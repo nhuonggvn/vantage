@@ -1,79 +1,117 @@
-<h1 align="center">vantage</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/vantage-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/vantage-logo-light.svg">
+    <img src="assets/vantage-logo-dark.svg" alt="vantage" width="340">
+  </picture>
+</p>
+
+<h3 align="center">The Windows-first, pure-Rust MCP alternative to OpenAI Skydive &amp; Freefall.</h3>
 
 <p align="center">
-  <b>The Windows-first, pure-Rust MCP alternative to OpenAI Skydive &amp; Freefall.</b><br/>
-  A <code>2.2 MB</code> single binary (<code>13 MB RAM</code>) that gives any MCP-compatible AI agent ultra-fast, sub-pixel-accurate Windows desktop &amp; OS control — at <b>15x–35x lower token cost</b>.
+  One <code>2.2 MB</code> native binary · <code>13.1 MB</code> live RAM · <b>99.4% UI token compression</b> · Sub-pixel multi-monitor accuracy.<br/>
+  Built from day one for Windows 10 &amp; 11 so Antigravity, Claude, Cursor, and Windsurf can control your desktop at native speed.
 </p>
 
 <p align="center">
-  <a href="https://github.com/nhuonggvn/vantage/actions/workflows/ci.yml"><img src="https://github.com/nhuonggvn/vantage/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/nhuonggvn/vantage/releases/latest"><img src="https://img.shields.io/github/v/release/nhuonggvn/vantage?label=release" alt="Latest Release"></a>
+  <a href="https://github.com/nhuonggvn/vantage/actions/workflows/ci.yml"><img src="https://github.com/nhuonggvn/vantage/actions/workflows/ci.yml/badge.svg" alt="Windows CI"></a>
+  <a href="https://github.com/nhuonggvn/vantage/releases/latest"><img src="https://img.shields.io/github/v/release/nhuonggvn/vantage?label=release&color=00b8d4" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/binary-2.2%20MB-brightgreen" alt="Binary 2.2 MB">
-  <img src="https://img.shields.io/badge/RAM-13.1%20MB-brightgreen" alt="RAM 13.1 MB">
+  <img src="https://img.shields.io/badge/binary-2.20%20MB-10b981" alt="2.20 MB">
+  <img src="https://img.shields.io/badge/RAM-13.1%20MB-10b981" alt="13.1 MB RAM">
+</p>
+
+<p align="center">
+  <a href="#quickstart-windows-10--11"><b>Quickstart</b></a> ·
+  <a href="#benchmarks--comparison"><b>Benchmarks</b></a> ·
+  <a href="#11-mcp-tools"><b>11 Tools</b></a> ·
+  <a href="#safety--privacy-first"><b>Security</b></a> ·
+  <a href="#roadmap"><b>Roadmap</b></a>
+</p>
+
+<p align="center">
+  <img src="assets/vantage-hero.svg" alt="vantage Windows desktop automation showcase" width="920">
 </p>
 
 ---
 
 ## Why `vantage`?
 
-While **OpenAI Skydive** is closed inside the ChatGPT app (and streams continuous 5 FPS H.264 video) and **Freefall** is built macOS-first (with Windows in preview), **`vantage`** is engineered from day one for **Windows 10/11** in **100% pure Rust** as a drop-in **Model Context Protocol (MCP)** server for **Antigravity, Claude Desktop, Cursor, Windsurf**, or any MCP host.
+- **OpenAI Skydive** is locked inside the ChatGPT app and burns **~60k–150k tokens/min** streaming continuous 5 FPS H.264 video.
+- **Freefall** is great on macOS, but its Windows support is still a multi-process preview.
+- **`windows-mcp`** requires a heavy Python runtime (`80–150 MB RAM`), dumps full UIA trees every turn, and struggles with mixed-DPI multi-monitor setups.
 
-Instead of burning 60k–150k vision tokens per minute or spawning slow Python runtimes, `vantage` combines:
-- **Compact Schema + Pruned UIA Tree Diff** — cuts UI token payloads by **72.3%** on first scan and **99.4%** on subsequent diffs (`51 tokens` vs `9,058 tokens`).
-- **Hybrid Perception (Deep BFS UIA + WinRT Native OCR)** — finds buttons, inputs, or canvas text in `~56 tokens` with **0 screenshots**, including diacritic-folded fuzzy OCR for multilingual/Vietnamese UIs.
-- **Per-Monitor V2 Mixed-DPI Geometry** — sub-pixel accurate `MOUSEEVENTF_VIRTUALDESK` mapping across multi-monitor setups, including negative secondary coordinates (e.g., `2560x1440@125%` + portrait `1080x1920@100%` at `(-1080, -57)`).
-- **High-Throughput Batch Executor (`1–25 steps`)** — runs multi-step clicks, drags, pastes, and conditional `wait_for` in a single MCP roundtrip with `DisplayFrameFence`.
-- **Skydive & Freefall-Grade Safety** — **Password Field Redaction** (blacks out password boxes before OCR/image), **Dry-Run Mode** (amber overlay preview, zero OS input), **Background Mode** (`UIA InvokePattern` & `ValuePattern`, zero pointer hijack), **Double-Esc Kill Switch (< 50 ms)**, **Physical Mouse Takeover**, and **OWASP LLM06 Guardrails**.
+**`vantage`** brings the best ideas from all of them into a **single 2.2 MB Rust MCP server** engineered specifically for Windows:
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <b>⚡ 99.4% Token Compression</b><br/>
+      Compact pipe-delimited UIA lines (<code>#42|Button|Save|180,240,80x32</code>) + <b>Pruned Tree Diff</b> cut 180 nodes from <code>9,058</code> → <code>51 tokens</code>.
+    </td>
+    <td width="33%" valign="top">
+      <b>🎯 Sub-Pixel Mixed-DPI</b><br/>
+      Per-Monitor V2 DPI + <code>MOUSEEVENTF_VIRTUALDESK</code> mapping handles 2K@125% + portrait 1080p@100% negative coordinates (<code>-1080,-57</code>) with zero drift.
+    </td>
+    <td width="33%" valign="top">
+      <b>👁️ 0-Screenshot Hybrid Find</b><br/>
+      <code>desktop_find</code> fuses 16-level BFS UIA + WinRT Native OCR (with diacritic-folded fuzzy matching) to locate elements in <code>~56 tokens</code>.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <b>🔒 Pixel-Level Password Blackout</b><br/>
+      Detects <code>IsPassword</code> &amp; credential fields via UIA and paints solid black <code>#000000</code> over them <i>before</i> OCR or JPEG/PNG encoding.
+    </td>
+    <td width="33%" valign="top">
+      <b>🧭 Dry-Run &amp; Background Mode</b><br/>
+      Preview batches in amber on a click-through Win32 overlay (<code>dry_run=true</code>), or invoke/type via UIA without moving the user's cursor (<code>background=true</code>).
+    </td>
+    <td width="33%" valign="top">
+      <b>🛑 Hardware Kill Switch &amp; OWASP</b><br/>
+      <b>Double-Esc (&lt;50 ms)</b>, physical mouse takeover, <code>DisplayFrameFence</code>, and OWASP LLM06 blocking destructive shell/path-traversal attacks.
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Benchmarks & Comparison
 
-Measured live on Windows 10 Pro (Dual-monitor mixed-DPI: `2560x1440 @ 125%` + `1080x1920 @ 100%`), Release build (`v0.2.0`):
+<p align="center">
+  <img src="assets/vantage-benchmark.svg" alt="vantage real-world benchmark chart" width="880">
+</p>
 
-| Metric | **vantage** *(Windows-first Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
+| Capability | **vantage v0.2** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Runtime & Footprint** | **1 `.exe` (`2.20 MB`), `13.1 MB RAM`** | ChatGPT Desktop + WebRTC H.264 | Swift + Python + Rust *(Windows preview)* | Python 3.12 (`80–150 MB RAM`) |
-| **Primary OS** | **Windows 10 / 11 Native** | macOS & Windows | macOS-first *(Windows preview)* | Windows |
-| **2K Screen Capture** | **`36 ms`** (GDI BitBlt + ROI PNG) | Live 5 FPS H.264 stream | Change-gated stream | ~200–400 ms |
-| **Local OCR (2K)** | **`112 ms`** (WinRT Native OCR) | Cloud Vision | Cloud / Local Vision | Optional |
-| **UIA Diff Cost (180 nodes)** | **`51 tokens`** (`195 bytes`, `-99.4%`) | Continuous video (~60k–150k tok/min) | Frame-gated | Full UIA dump every turn |
-| **Password Redaction** | **Yes** (pixel blackout before OCR/encode) | Ephemeral media | Yes | No |
-| **Dry-Run & Background Mode** | **Yes** (Amber Overlay + UIA Invoke/Value) | Guide / Overlay | Yes (Drive / Bg / Dry-run / Guide) | No |
-| **OS Hybrid Tools** | **Window, Clipboard, Process, FS, Shell** | GUI only | GUI-focused | Yes |
-| **Works with Any MCP Agent** | **Yes** (Antigravity, Claude, Cursor, etc.) | Closed (ChatGPT only) | Standalone App / CLI | Yes |
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Host["MCP Host\n(Antigravity / Claude / Cursor)"] <-->|"JSON-RPC 2.0 (stdio)"| MCP["1. MCP Gateway\n(11 Compact Tools)"]
-    MCP --> Guard["2. Safety & Takeover\n• OWASP LLM06\n• Double-Esc (<50ms)\n• Physical Mouse Watchdog\n• Password Redaction"]
-    Guard --> Exec["3. Batch Executor (1–25 steps)\n• DisplayFrameFence\n• Dry-Run & Background UIA\n• Conditional WaitFor"]
-    Exec --> Win["4. Windows Native Core\n• Per-Monitor V2 Mixed-DPI\n• GDI Capture + ROI\n• Deep BFS UIA + WinRT OCR\n• Window / Clipboard / SysOps"]
-    Guard --> Hud["5. Tight Win32 Overlay\n• Click-Through tiny-skia\n• WDA_EXCLUDEFROMCAPTURE"]
-```
+| **Footprint** | **1 `.exe` (`2.20 MB`), `13.1 MB RAM`** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
+| **Windows Native Readiness** | **Windows-first (Production)** | Windows 10/11 | macOS-first *(Win preview)* | Windows |
+| **Token Cost / 1-min Task** | **`~2.5k – 4.5k tokens`** *(15x–35x lower)* | `~60k – 150k tokens` | Stream-gated | `~15k – 25k tokens` |
+| **2K Screen Capture / Local OCR** | **`36 ms`** / **`112 ms`** (WinRT) | 5 FPS live video | Frame-gated | ~250–400 ms |
+| **UIA Diff (180 nodes)** | **`51 tokens`** (`195 bytes`, `-99.4%`) | Video + AX diff | Frame-gated | Full dump every turn |
+| **Password Redaction** | **Yes** (pixel blackout) | Ephemeral stream | Yes | No |
+| **Dry-Run &amp; Background UIA** | **Yes** (Amber overlay + Invoke/Value) | Guide overlay | Yes | No |
+| **Hybrid OS Tools** | **Window, Clipboard, Process, FS, Shell** | GUI only | GUI-focused | Yes |
+| **Any MCP Agent Compatible** | **Yes** (Antigravity, Claude, Cursor, Windsurf) | Closed | Standalone app / CLI | Yes |
 
 ---
 
 ## Quickstart (Windows 10 / 11)
 
-### 1. One-Line Install (verifies SHA-256 automatically)
+### 1. One-Line Install *(auto-verifies `SHA256SUMS.txt`)*
 
 ```powershell
 irm https://raw.githubusercontent.com/nhuonggvn/vantage/main/install.ps1 | iex
 ```
 
-Or download `vantage-mcp-windows-x64.exe` and `SHA256SUMS.txt` directly from [Releases](https://github.com/nhuonggvn/vantage/releases/latest).
+Or download `vantage-mcp-windows-x64.exe` directly from the [Latest Release](https://github.com/nhuonggvn/vantage/releases/latest).
 
-### 2. Connect to Your MCP Host
+### 2. Plug Into Your MCP Host
 
-Add `vantage` to your `mcp_config.json` (Antigravity, Claude Desktop, Cursor, Windsurf):
+<details open>
+<summary><b>Antigravity / Claude Desktop / Cursor / Windsurf (<code>mcp_config.json</code>)</b></summary>
 
 ```json
 {
@@ -86,30 +124,110 @@ Add `vantage` to your `mcp_config.json` (Antigravity, Claude Desktop, Cursor, Wi
 }
 ```
 
-### 3. Verify Your Environment
+</details>
+
+<details>
+<summary><b>Verify Installation &amp; Multi-Monitor DPI (<code>doctor</code> / <code>self-check</code>)</b></summary>
 
 ```powershell
 vantage-mcp.exe doctor
 vantage-mcp.exe self-check
 ```
 
+Sample output on a dual-monitor mixed-DPI Windows 10 machine:
+
+```text
+=== VANTAGE MCP DOCTOR ===
+Version        : 0.2.0
+Topology Hash  : e1139df61163ffc6
+Virtual Screen : (-1080, -57) 3640x1920
+  Monitor [0]  : \\.\DISPLAY1 | 2560x1440 @ (0,0) | scale 1.25x | primary=true
+  Monitor [1]  : \\.\DISPLAY2 | 1080x1920 @ (-1080,-57) | scale 1.00x | primary=false
+GDI Capture    : OK (36 ms)
+WinRT OCR      : OK (150 lines, 112 ms)
+UIA Deep Tree  : OK (116 nodes, 231 ms)
+Clipboard I/O  : OK
+```
+
+</details>
+
 ---
 
 ## 11 MCP Tools
 
-| # | Tool | Purpose |
+| # | Tool | Description |
 | :-: | :--- | :--- |
 | 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
-| 2 | `desktop_find` | Hybrid **UIA + WinRT OCR** element locator (diacritic-folded + fuzzy Levenshtein) returning exact physical coordinates in `~56 tokens` with zero image upload. |
-| 3 | `desktop_act_batch` | Executes **1–25 chained steps** (`click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `dry_run`, and `background` mode. |
-| 4 | `window_manage` | Native `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` in `< 5 ms`. |
-| 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode & TSV spreadsheet pasting in `< 2 ms`). |
-| 6 | `desktop_wait_for` | Conditional polling for `window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, or `pixel_settled`. |
-| 7 | `overlay_draw` | Draws/clears boxes, circles, and crosshairs on a tight-bounded Win32 click-through overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`). |
-| 8 | `safety_control` | Inspects or resets the **Double-Esc Kill Switch** & **Physical Input Takeover** watchdog state. |
-| 9 | `sys_process` | Lists running Windows processes with WorkingSet RAM (MB) or terminates a PID (OWASP LLM06 gated). |
+| 2 | `desktop_find` | Hybrid **UIA + WinRT OCR** locator (diacritic-folded + Levenshtein fuzzy match) returning exact physical coordinates in `~56 tokens` with zero image upload. |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `dry_run`, and `background` mode. |
+| 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
+| 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
+| 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, `pixel_settled`). |
+| 7 | `overlay_draw` | Draws/clears boxes, circles, and crosshairs on a tight-bounded Win32 click-through overlay excluded from capture (`WDA_EXCLUDEFROMCAPTURE`). |
+| 8 | `safety_control` | Inspects or resets the **Double-Esc Kill Switch** &amp; **Physical Mouse Takeover** watchdog state. |
+| 9 | `sys_process` | Lists Windows processes with live WorkingSet RAM (MB) or terminates a PID (OWASP LLM06 gated). |
 | 10 | `sys_fs` | Safe `read`, `list`, `write`, and `delete` with path-traversal protection against system directories. |
 | 11 | `sys_shell` | Bounded-timeout PowerShell execution protected by OWASP LLM06 command guardrails. |
+
+<details>
+<summary><b>Example Tool Calls (Dry-Run Preview, Background UIA, 0-Screenshot Window Move)</b></summary>
+
+```json
+// 1. Preview a multi-step batch safely in amber on screen (zero OS input)
+{
+  "name": "desktop_act_batch",
+  "arguments": {
+    "dry_run": true,
+    "steps": [
+      { "op": "click_point", "x": 237, "y": 300 },
+      { "op": "clipboard_paste", "text": "CPU\tCost\r\nR5 5600X\t2770" }
+    ]
+  }
+}
+
+// 2. Interact with a background control without moving the user's mouse
+{
+  "name": "desktop_act_batch",
+  "arguments": {
+    "background": true,
+    "steps": [
+      { "op": "set_node_value", "node_id": 14, "text": "Hello from vantage" },
+      { "op": "click_node", "node_id": 15 }
+    ]
+  }
+}
+
+// 3. Move an app from a portrait secondary monitor to the primary 2K display (~300 tokens, 0 screenshots)
+{
+  "name": "window_manage",
+  "arguments": { "action": "resize_move", "target": "0x4024a", "x": 0, "y": 0, "width": 2560, "height": 1390 }
+}
+```
+
+</details>
+
+---
+
+## Safety & Privacy First
+
+See [SECURITY.md](SECURITY.md) for the full threat model:
+- **Zero telemetry, zero outbound network calls** — everything runs locally in native Win32/WinRT.
+- **Double-Esc Kill Switch (`< 50 ms`) &amp; Physical Input Takeover** — human input always overrides an active batch.
+- **Password Redaction** — masks credential fields at the RGBA pixel buffer level before OCR or image encoding.
+- **OWASP LLM06 Guardrails** — blocks `format`, `diskpart`, `bcdedit`, `-EncodedCommand`, `iex`, and path-traversal writes/deletes targeting `System32` / `SysWOW64` / `Program Files`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Host["MCP Host\n(Antigravity / Claude / Cursor)"] <-->|"JSON-RPC 2.0 (stdio)"| MCP["1. MCP Gateway\n(11 Compact Tools)"]
+    MCP --> Guard["2. Safety & Takeover\n• OWASP LLM06\n• Double-Esc (<50ms)\n• Physical Watchdog\n• Password Redaction"]
+    Guard --> Exec["3. Batch Executor (1–25 steps)\n• DisplayFrameFence\n• Dry-Run & Background UIA\n• Conditional WaitFor"]
+    Exec --> Win["4. Windows Native Core\n• Per-Monitor V2 Mixed-DPI\n• GDI Capture + ROI\n• Deep BFS UIA + WinRT OCR\n• Window / Clipboard / SysOps"]
+    Guard --> Hud["5. Tight Win32 Overlay\n• Click-Through tiny-skia\n• WDA_EXCLUDEFROMCAPTURE"]
+```
 
 ---
 
@@ -118,16 +236,25 @@ vantage-mcp.exe self-check
 Requires Rust `1.89+` on Windows 10/11:
 
 ```powershell
-# Run strict warning check + 8 unit tests + 5-gate live Adversarial QA integration suite
+# Strict warning check + 8 unit tests + 5-gate live Adversarial QA integration suite
 $env:RUSTFLAGS = "-D warnings"
 cargo test --all-targets
 
-# Build optimized single-file release binary (~2.2 MB, LTO fat, stripped)
+# Optimized single-file release build (~2.20 MB, LTO fat, stripped)
 cargo build --release
 ```
 
 ---
 
-## License
+## Roadmap
 
-[MIT](LICENSE)
+- [x] **v0.1** — Pure-Rust MCP server, Per-Monitor V2 Mixed-DPI, BFS 16-level UIA Diff, WinRT OCR, 25-step Batch, OWASP LLM06, Double-Esc Watchdog
+- [x] **v0.2** — Compact Schema (`-99.4%` diff tokens), Password Pixel Redaction, Dry-Run Amber Overlay, Background UIA `InvokePattern` / `ValuePattern`, 1-line SHA-256 Installer
+- [ ] **v0.3** — Zero-copy DXGI / Windows Graphics Capture (WGC), live WebSocket/WebRTC streaming mode for real-time voice companions, winget package &amp; signed MSI installer
+
+---
+
+<p align="center">
+  MIT License · Built with 🦀 Rust for Windows power users &amp; AI agents.<br/>
+  If <code>vantage</code> saves you tokens or beats slow Python desktop MCPs, consider giving it a ⭐!
+</p>
