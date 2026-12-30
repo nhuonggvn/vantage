@@ -1,10 +1,11 @@
 // Module quét cây Windows UI Automation (UIA) chuyên sâu trên luồng COM riêng + Pruned Tree Diff
 use crate::geometry::Rect;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use xxhash_rust::xxh3::xxh3_64;
 use windows::Win32::{
     Foundation::HWND,
     System::Com::{
@@ -26,6 +27,10 @@ use windows::core::BSTR;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiNode {
     pub id: u32,
+    #[serde(default)]
+    pub stable_ref: String,
+    #[serde(default)]
+    pub hwnd: isize,
     pub role: String,
     pub name: String,
     pub automation_id: String,
@@ -34,6 +39,26 @@ pub struct UiNode {
     pub enabled: bool,
     #[serde(default)]
     pub is_password: bool,
+}
+
+/// Tạo mã tham chiếu ổn định cho phần tử UI (không đổi khi tọa độ dịch nhẹ hoặc node_id đánh số lại)
+pub fn compute_stable_ref(
+    hwnd: isize,
+    role: &str,
+    name: &str,
+    automation_id: &str,
+    occurrence: u32,
+) -> String {
+    let key = format!(
+        "{}|{}|{}|{}|{}",
+        hwnd,
+        role.trim(),
+        name.trim(),
+        automation_id.trim(),
+        occurrence
+    );
+    let h = xxh3_64(key.as_bytes()) & 0xFFFF_FFFF_FFFF;
+    format!("ref_{:012x}", h)
 }
 
 impl UiNode {
@@ -299,6 +324,7 @@ fn walk_window_uia(
     queue.push_back((root, 0));
     let mut next_id: u32 = 1;
     let mut visited: usize = 0;
+    let mut occ_counter: HashMap<(String, String, String), u32> = HashMap::new();
     let max_visited: usize = (max_nodes * 12).clamp(600, 4000);
     let _ = TreeScope_Element;
 
@@ -356,11 +382,22 @@ fn walk_window_uia(
                 } else {
                     name.chars().take(120).collect()
                 };
+                let short_aid: String = automation_id.chars().take(64).collect();
+                let occ_key = (role.to_string(), short_name.clone(), short_aid.clone());
+                let occ = {
+                    let entry = occ_counter.entry(occ_key).or_insert(0);
+                    let cur = *entry;
+                    *entry += 1;
+                    cur
+                };
+                let stable_ref = compute_stable_ref(hwnd_val, role, &short_name, &short_aid, occ);
                 nodes.push(UiNode {
                     id: next_id,
+                    stable_ref,
+                    hwnd: hwnd_val,
                     role: role.to_string(),
                     name: short_name,
-                    automation_id: automation_id.chars().take(64).collect(),
+                    automation_id: short_aid,
                     bounds,
                     interactive,
                     enabled,
@@ -446,6 +483,8 @@ mod tests {
     fn tree_diff_prunes_unchanged_nodes() {
         let n1 = UiNode {
             id: 1,
+            stable_ref: compute_stable_ref(100, "Button", "Save", "btn_save", 0),
+            hwnd: 100,
             role: "Button".into(),
             name: "Save".into(),
             automation_id: "btn_save".into(),
@@ -456,6 +495,8 @@ mod tests {
         };
         let n2 = UiNode {
             id: 2,
+            stable_ref: compute_stable_ref(100, "Button", "Cancel", "btn_cancel", 0),
+            hwnd: 100,
             role: "Button".into(),
             name: "Cancel".into(),
             automation_id: "btn_cancel".into(),
@@ -466,6 +507,8 @@ mod tests {
         };
         let n3 = UiNode {
             id: 3,
+            stable_ref: compute_stable_ref(100, "Text", "Saved!", "", 0),
+            hwnd: 100,
             role: "Text".into(),
             name: "Saved!".into(),
             automation_id: "".into(),
@@ -483,5 +526,11 @@ mod tests {
         assert_eq!(n1.to_compact_line(), "#1|Button|Save|10,10,80x30");
         assert!(looks_like_password_field("Edit", "Nhập mật khẩu", ""));
         assert!(!looks_like_password_field("Button", "Password Help", ""));
+
+        // Đảm bảo stable_ref không đổi khi tọa độ dịch chuyển nhưng khác biệt khi xuất hiện lần 2
+        let moved_ref = compute_stable_ref(100, "Button", "Save", "btn_save", 0);
+        let second_ref = compute_stable_ref(100, "Button", "Save", "btn_save", 1);
+        assert_eq!(n1.stable_ref, moved_ref);
+        assert_ne!(n1.stable_ref, second_ref);
     }
 }

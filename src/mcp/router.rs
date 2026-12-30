@@ -1,13 +1,15 @@
 // Bộ định tuyến thực thi 11 MCP Tools và quản lý trạng thái phiên quan sát của Vantage
 use crate::capture::capture_rect;
-use crate::executor::batch::{BatchOptions, BatchStep, FenceMode, FrameFence, execute_batch};
+use crate::executor::batch::{
+    BatchOptions, BatchStep, FenceMode, FrameFence, VerifyExpect, execute_batch,
+};
 use crate::executor::wait::{WaitCondition, wait_for_condition};
 use crate::geometry::{Rect, enumerate_topology};
 use crate::os::{clipboard, sys_ops, window};
 use crate::overlay::{OverlayHandle, OverlayShape};
-use crate::perception::find_hybrid;
 use crate::perception::ocr::recognize_frame;
 use crate::perception::uia::{UiNode, UiaWorker, compute_tree_diff};
+use crate::perception::{FindScope, find_scoped};
 use crate::safety::watchdog;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -321,34 +323,34 @@ fn handle_observe(state: Arc<AppState>, args: Value) -> Value {
 fn handle_find(state: Arc<AppState>, args: Value) -> Value {
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let role = args.get("role").and_then(|v| v.as_str());
+    let scope: FindScope = args
+        .get("scope")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(FindScope::Active);
+    let target_window = args.get("target_window").and_then(|v| v.as_str());
+    let max_windows = args.get("max_windows").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
     let use_ocr = args.get("use_ocr").and_then(|v| v.as_bool()).unwrap_or(true);
     let monitor_index = args.get("monitor_index").and_then(|v| v.as_u64()).map(|v| v as usize);
     let highlight = args.get("highlight").and_then(|v| v.as_bool()).unwrap_or(true);
 
     let topo = enumerate_topology();
-    let capture_bounds = topo
-        .monitor_by_index(monitor_index)
-        .map(|m| m.bounds)
-        .unwrap_or(topo.virtual_bounds);
-    let active_hwnd = window::get_active_window().map(|w| w.hwnd);
-
-    let cached_nodes = {
+    let (cached_nodes, cached_hwnd) = {
         let snap = state.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        if snap.hwnd == active_hwnd {
-            snap.nodes.clone()
-        } else {
-            Vec::new()
-        }
+        (snap.nodes.clone(), snap.hwnd)
     };
 
-    match find_hybrid(
+    match find_scoped(
         &state.uia,
+        &topo,
         &cached_nodes,
-        active_hwnd,
-        capture_bounds,
+        cached_hwnd,
+        scope,
+        target_window,
+        monitor_index,
         query,
         role,
         use_ocr,
+        max_windows,
     ) {
         Ok((matches, _)) => {
             if highlight {
@@ -356,14 +358,18 @@ fn handle_find(state: Arc<AppState>, args: Value) -> Value {
                     state.overlay.flash_box(topo.virtual_bounds, first.bounds);
                 }
             }
-            text_result(
-                json!({
-                    "query": query,
-                    "count": matches.len(),
-                    "matches": matches
-                }),
-                false,
-            )
+            let mut payload = json!({
+                "query": query,
+                "scope": scope,
+                "count": matches.len(),
+                "matches": matches
+            });
+            if matches.is_empty() && scope == FindScope::Active {
+                payload["hint"] = json!(
+                    "Không thấy trong cửa sổ foreground. Thử lại với scope='all_visible' hoặc target_window để tìm xuyên cửa sổ."
+                );
+            }
+            text_result(payload, false)
         }
         Err(e) => text_result(json!({ "error": e }), true),
     }
@@ -390,6 +396,10 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         .get("abort_on_mouse_move")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let verify = args.get("verify").and_then(|v| v.as_bool()).unwrap_or(false);
+    let expect: Option<VerifyExpect> = args
+        .get("expect")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     let return_image = args.get("return_image").and_then(|v| v.as_bool()).unwrap_or(false);
     let monitor_index = args.get("monitor_index").and_then(|v| v.as_u64()).map(|v| v as usize);
     let confirm_token = args.get("confirm_token").and_then(|v| v.as_str());
@@ -434,6 +444,8 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         dry_run,
         background,
         abort_on_mouse_move,
+        verify,
+        expect,
         confirm_token,
     };
 

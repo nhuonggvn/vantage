@@ -4,19 +4,22 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
+use std::thread;
+use std::time::{Duration, Instant};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, RECT},
+    Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     System::Threading::{
         AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, GetForegroundWindow,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, WM_CLOSE,
+        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, GA_ROOT, GetAncestor,
+        GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        SWP_NOZORDER, WM_CLOSE, WindowFromPoint,
     },
 };
 
@@ -136,6 +139,19 @@ pub fn get_active_window() -> Option<WindowInfo> {
     inspect_window(fg)
 }
 
+/// Kiểm tra cửa sổ top-level thực sự nằm trên cùng tại tọa độ pixel vật lý (x, y) bằng WindowFromPoint
+pub fn window_at_point(x: i32, y: i32) -> Option<WindowInfo> {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let top = if root.is_null() { hit } else { root };
+        inspect_window(top)
+    }
+}
+
 /// Liệt kê tất cả cửa sổ người dùng đang mở (loại bỏ cửa sổ hệ thống vô hình và UWP cloaked)
 pub fn list_windows(filter: Option<&str>) -> Vec<WindowInfo> {
     struct Ctx {
@@ -209,13 +225,13 @@ pub fn resolve_hwnd(target: &str) -> Option<WindowInfo> {
         .cloned()
 }
 
-/// Đưa cửa sổ lên foreground chắc chắn bằng AttachThreadInput
+/// Đưa cửa sổ lên foreground chắc chắn bằng AttachThreadInput kèm xác thực GetForegroundWindow
 pub fn focus_window(hwnd_val: isize) -> Result<WindowInfo, String> {
     let hwnd = hwnd_val as HWND;
     if hwnd.is_null() {
         return Err("HWND không hợp lệ".to_string());
     }
-    unsafe {
+    let attempt_focus = || unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -246,6 +262,22 @@ pub fn focus_window(hwnd_val: isize) -> Result<WindowInfo, String> {
         if attached_fg {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
+    };
+
+    attempt_focus();
+
+    // Chờ xác thực cửa sổ thực sự lên foreground (tối đa 160ms, thử lại 1 lần ở mốc 70ms)
+    let deadline = Instant::now() + Duration::from_millis(160);
+    let mut retried = false;
+    while Instant::now() < deadline {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            break;
+        }
+        if !retried && deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(90) {
+            retried = true;
+            attempt_focus();
+        }
+        thread::sleep(Duration::from_millis(15));
     }
 
     inspect_window(hwnd).ok_or_else(|| "Không đọc được trạng thái cửa sổ sau khi focus".to_string())

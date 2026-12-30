@@ -1,4 +1,5 @@
-// Bộ thực thi chuỗi hành động tốc độ cao (1-25 bước/lệnh) tích hợp FrameFence, Dry-Run, Background UIA, Overlay và OWASP
+// Bộ thực thi chuỗi hành động tốc độ cao (1-25 bước/lệnh) tích hợp FrameFence, Hit-Test, Act->Verify, Dry-Run, Background UIA, Overlay và OWASP
+use crate::capture::capture_rect;
 use crate::executor::input::{
     MouseButton, click_physical, drag_physical, move_mouse_physical, press_key_chord,
     scroll_physical, type_unicode_text,
@@ -7,8 +8,8 @@ use crate::executor::wait::{WaitCondition, wait_for_condition};
 use crate::geometry::{DisplayTopology, Rect};
 use crate::os::{clipboard, window};
 use crate::overlay::{OverlayHandle, OverlayShape};
-use crate::perception::find_hybrid;
 use crate::perception::uia::{UiNode, UiaWorker};
+use crate::perception::{FindScope, FoundMatch, find_scoped, score_text_match};
 use crate::safety::guard::{RiskLevel, assess_ui_target, is_confirmed};
 use crate::safety::watchdog;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,60 @@ pub enum FenceMode {
     #[default]
     Relaxed,
     Strict,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickAnchor {
+    #[default]
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeTarget {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VerifyExpect {
+    #[serde(default)]
+    pub uia_changed: Option<bool>,
+    #[serde(default)]
+    pub pixel_changed: Option<bool>,
+    #[serde(default)]
+    pub text_appeared: Option<String>,
+    #[serde(default)]
+    pub window_title_contains: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OccludedBy {
+    pub hwnd: isize,
+    pub hwnd_hex: String,
+    pub title: String,
+    pub process: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepReport {
+    pub index: usize,
+    pub op: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    pub elapsed_ms: u64,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occluded_by: Option<OccludedBy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,9 +94,20 @@ pub enum BatchStep {
         count: u8,
         #[serde(default)]
         target_label: Option<String>,
+        #[serde(default)]
+        check_occlusion: Option<bool>,
     },
     ClickNode {
-        node_id: u32,
+        #[serde(default)]
+        node_id: Option<u32>,
+        #[serde(rename = "ref", default)]
+        element_ref: Option<String>,
+        #[serde(default)]
+        target: Option<NodeTarget>,
+        #[serde(default)]
+        anchor: ClickAnchor,
+        #[serde(default = "default_true")]
+        auto_rescan: bool,
         #[serde(default)]
         button: MouseButton,
         #[serde(default = "default_one")]
@@ -49,15 +115,29 @@ pub enum BatchStep {
         #[serde(default)]
         prefer_invoke: bool,
     },
-    /// Tìm phần tử bằng UIA + WinRT OCR rồi bấm ngay trong 1 lượt MCP duy nhất (giảm 50% độ trễ)
+    /// Tìm phần tử bằng UIA + WinRT OCR (hỗ trợ xuyên cửa sổ) rồi bấm ngay trong 1 lượt MCP duy nhất
     ClickQuery {
         query: String,
         #[serde(default)]
         role: Option<String>,
+        #[serde(default)]
+        scope: FindScope,
+        #[serde(default)]
+        target_window: Option<String>,
+        #[serde(default = "default_true")]
+        auto_focus: bool,
         #[serde(default = "default_true")]
         use_ocr: bool,
         #[serde(default)]
         monitor_index: Option<usize>,
+        #[serde(default)]
+        anchor: ClickAnchor,
+        #[serde(default = "default_min_score")]
+        min_score: u32,
+        #[serde(default)]
+        allow_ambiguous: bool,
+        #[serde(default)]
+        retries: u8,
         #[serde(default)]
         button: MouseButton,
         #[serde(default = "default_one")]
@@ -65,7 +145,14 @@ pub enum BatchStep {
     },
     /// Điền chữ trực tiếp vào ô nhập liệu qua UIA ValuePattern (không giật chuột ở chế độ background)
     SetNodeValue {
-        node_id: u32,
+        #[serde(default)]
+        node_id: Option<u32>,
+        #[serde(rename = "ref", default)]
+        element_ref: Option<String>,
+        #[serde(default)]
+        target: Option<NodeTarget>,
+        #[serde(default = "default_true")]
+        auto_rescan: bool,
         text: String,
         #[serde(default)]
         fallback_to_input: bool,
@@ -125,11 +212,34 @@ pub enum BatchStep {
     },
 }
 
+impl BatchStep {
+    pub fn op_name(&self) -> &'static str {
+        match self {
+            BatchStep::ClickPoint { .. } => "click_point",
+            BatchStep::ClickNode { .. } => "click_node",
+            BatchStep::ClickQuery { .. } => "click_query",
+            BatchStep::SetNodeValue { .. } => "set_node_value",
+            BatchStep::Move { .. } => "move",
+            BatchStep::Drag { .. } => "drag",
+            BatchStep::Scroll { .. } => "scroll",
+            BatchStep::TypeText { .. } => "type_text",
+            BatchStep::PressKey { .. } => "press_key",
+            BatchStep::ClipboardPaste { .. } => "clipboard_paste",
+            BatchStep::FocusWindow { .. } => "focus_window",
+            BatchStep::Wait { .. } => "wait",
+            BatchStep::WaitFor { .. } => "wait_for",
+        }
+    }
+}
+
 fn default_one() -> u8 {
     1
 }
 fn default_true() -> bool {
     true
+}
+fn default_min_score() -> u32 {
+    70
 }
 fn default_drag_steps() -> u32 {
     14
@@ -152,6 +262,8 @@ pub struct BatchOptions<'a> {
     pub dry_run: bool,
     pub background: bool,
     pub abort_on_mouse_move: bool,
+    pub verify: bool,
+    pub expect: Option<VerifyExpect>,
     pub confirm_token: Option<&'a str>,
 }
 
@@ -161,8 +273,19 @@ pub struct BatchReport {
     pub completed_steps: usize,
     pub total_steps: usize,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
     pub error: Option<String>,
     pub interrupted_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occluded_by: Option<OccludedBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambiguous: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<FoundMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_actions: Option<Vec<String>>,
+    pub steps: Vec<StepReport>,
     pub logs: Vec<String>,
 }
 
@@ -180,11 +303,320 @@ fn resolve_xy(
     }
 }
 
+/// Tính tọa độ điểm bấm theo neo tương đối trên khung hình chữ nhật của phần tử
+pub fn compute_anchor_point(bounds: Rect, anchor: ClickAnchor) -> (i32, i32) {
+    let (cx, cy) = bounds.center();
+    let pad_x = (bounds.width / 5).clamp(2, 14);
+    let pad_y = (bounds.height / 5).clamp(2, 14);
+    match anchor {
+        ClickAnchor::Center => (cx, cy),
+        ClickAnchor::Left => (bounds.x + pad_x, cy),
+        ClickAnchor::Right => ((bounds.x + bounds.width - pad_x).max(bounds.x), cy),
+        ClickAnchor::Top => (cx, bounds.y + pad_y),
+        ClickAnchor::Bottom => (cx, (bounds.y + bounds.height - pad_y).max(bounds.y)),
+    }
+}
+
+/// Kiểm tra biên vùng hiển thị vật lý và hit-test WindowFromPoint chống bấm đâm xuyên sang cửa sổ đang che
+fn validate_click_target(
+    topo: &DisplayTopology,
+    px: i32,
+    py: i32,
+    expected_hwnd: Option<isize>,
+    check_occlusion: bool,
+) -> Result<(), (String, Option<OccludedBy>)> {
+    if !topo.virtual_bounds.contains(px, py) {
+        return Err((
+            format!(
+                "Tọa độ ({}, {}) nằm ngoài vùng hiển thị khả dụng ({},{},{}x{})",
+                px,
+                py,
+                topo.virtual_bounds.x,
+                topo.virtual_bounds.y,
+                topo.virtual_bounds.width,
+                topo.virtual_bounds.height
+            ),
+            None,
+        ));
+    }
+
+    if check_occlusion {
+        if let Some(exp_hwnd) = expected_hwnd {
+            if let Some(hit_win) = window::window_at_point(px, py) {
+                if hit_win.hwnd != exp_hwnd && !hit_win.title.starts_with("Vantage.Overlay") {
+                    let occ = OccludedBy {
+                        hwnd: hit_win.hwnd,
+                        hwnd_hex: hit_win.hwnd_hex.clone(),
+                        title: hit_win.title.clone(),
+                        process: hit_win.process_name.clone(),
+                    };
+                    return Err((
+                        format!(
+                            "Điểm ({}, {}) đang bị cửa sổ khác che: '{}' ({} / {})",
+                            px, py, hit_win.title, hit_win.process_name, hit_win.hwnd_hex
+                        ),
+                        Some(occ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Kiểm tra độ mơ hồ của kết quả click_query để tránh bấm bừa khi điểm thấp hoặc nhiều nút giống nhau
+pub fn evaluate_ambiguity(
+    matches: &[FoundMatch],
+    min_score: u32,
+    allow_ambiguous: bool,
+) -> Option<String> {
+    let top = matches.first()?;
+    if top.score < min_score {
+        return Some(format!(
+            "Độ khớp cao nhất chỉ đạt {}/100 (thấp hơn ngưỡng min_score={}) cho '{}'",
+            top.score, min_score, top.text
+        ));
+    }
+    if !allow_ambiguous && matches.len() >= 2 {
+        let second = &matches[1];
+        let diff_pos = (top.center[0] - second.center[0]).abs() > 24
+            || (top.center[1] - second.center[1]).abs() > 20;
+        if diff_pos && top.score < 98 && top.score.saturating_sub(second.score) <= 3 {
+            return Some(format!(
+                "Có nhiều phần tử khớp gần bằng nhau: '{}' ({}) vs '{}' ({})",
+                top.text, top.score, second.text, second.score
+            ));
+        }
+    }
+    None
+}
+
+/// Tìm phần tử UI theo ref ổn định, node_id hoặc bộ lọc ngữ nghĩa target{role, name, index}
+pub fn resolve_node_in_slice<'a>(
+    nodes: &'a [UiNode],
+    node_id: Option<u32>,
+    element_ref: Option<&str>,
+    target: Option<&NodeTarget>,
+) -> Option<&'a UiNode> {
+    if let Some(r) = element_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = nodes.iter().find(|n| n.stable_ref == r) {
+            return Some(found);
+        }
+    }
+    if let Some(id) = node_id {
+        if let Some(found) = nodes.iter().find(|n| n.id == id) {
+            return Some(found);
+        }
+    }
+    if let Some(tgt) = target {
+        let role_l = tgt.role.as_deref().map(|s| s.trim().to_lowercase());
+        let name_q = tgt.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mut matched: Vec<(&UiNode, u32)> = nodes
+            .iter()
+            .filter_map(|n| {
+                if let Some(ref rl) = role_l {
+                    if n.role.to_lowercase() != *rl {
+                        return None;
+                    }
+                }
+                let score = match name_q {
+                    Some(q) => score_text_match(&n.name, q).max(score_text_match(&n.automation_id, q)),
+                    None => 80,
+                };
+                if score > 0 {
+                    Some((n, score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matched.sort_by(|a, b| b.1.cmp(&a.1));
+        let idx = tgt.index.unwrap_or(0);
+        if let Some((node, _)) = matched.get(idx) {
+            return Some(*node);
+        }
+    }
+    None
+}
+
+/// Tìm và tự động quét lại (auto_rescan) khi node_id bị stale hoặc giao diện vừa thay đổi nhẹ
+fn resolve_node_with_rescan(
+    uia: &UiaWorker,
+    cached_nodes: &[UiNode],
+    expected_hwnd: Option<isize>,
+    node_id: Option<u32>,
+    element_ref: Option<&str>,
+    target: Option<&NodeTarget>,
+    auto_rescan: bool,
+) -> Result<UiNode, String> {
+    if let Some(n) = resolve_node_in_slice(cached_nodes, node_id, element_ref, target) {
+        // Nếu người dùng truyền node_id kèm ref hoặc có cửa sổ khác mới focus, ưu tiên kiểm tra stale
+        return Ok(n.clone());
+    }
+
+    if auto_rescan && (element_ref.is_some() || target.is_some()) {
+        let scan_hwnd = expected_hwnd.or_else(|| window::get_active_window().map(|w| w.hwnd));
+        if let Some(h) = scan_hwnd {
+            if let Ok((fresh_nodes, _)) = uia.snapshot(h, 260, 16, 700) {
+                if let Some(n) = resolve_node_in_slice(&fresh_nodes, None, element_ref, target) {
+                    return Ok(n.clone());
+                }
+            }
+        }
+    }
+
+    let desc = if let Some(r) = element_ref {
+        format!("ref='{}'", r)
+    } else if let Some(id) = node_id {
+        format!("node_id={}", id)
+    } else {
+        "target".to_string()
+    };
+    Err(format!(
+        "Không tìm thấy phần tử {} trong snapshot hiện tại (đã stale hoặc cửa sổ đã thay đổi)",
+        desc
+    ))
+}
+
+struct PreVerifyState {
+    fg_hwnd: Option<isize>,
+    fg_title: String,
+    roi: Option<Rect>,
+    roi_hash: Option<u64>,
+    uia_sig: Option<u64>,
+}
+
+fn capture_pre_verify(
+    topo: &DisplayTopology,
+    uia: &UiaWorker,
+    probe_point: Option<(i32, i32)>,
+    need_uia: bool,
+) -> PreVerifyState {
+    let fg = window::get_active_window();
+    let fg_hwnd = fg.as_ref().map(|w| w.hwnd);
+    let fg_title = fg.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+
+    let roi = probe_point.and_then(|(px, py)| {
+        topo.virtual_bounds.clamp_subrect(Rect {
+            x: px - 70,
+            y: py - 70,
+            width: 140,
+            height: 140,
+        })
+    });
+    let roi_hash = roi.and_then(|r| capture_rect(r).ok().map(|f| f.pixel_hash));
+
+    let uia_sig = if need_uia {
+        fg_hwnd.and_then(|h| {
+            uia.snapshot(h, 120, 10, 350).ok().map(|(nodes, _)| {
+                let mut acc = nodes.len() as u64;
+                for n in &nodes {
+                    acc = acc.wrapping_mul(31).wrapping_add(n.bounds.x as u64 ^ n.bounds.y as u64);
+                }
+                acc
+            })
+        })
+    } else {
+        None
+    };
+
+    PreVerifyState {
+        fg_hwnd,
+        fg_title,
+        roi,
+        roi_hash,
+        uia_sig,
+    }
+}
+
+fn evaluate_post_verify(
+    uia: &UiaWorker,
+    topo: &DisplayTopology,
+    pre: &PreVerifyState,
+    expect: Option<&VerifyExpect>,
+) -> bool {
+    // Chờ UI ổn định ngắn sau thao tác trước khi đo lại
+    thread::sleep(Duration::from_millis(85));
+
+    let fg = window::get_active_window();
+    let cur_hwnd = fg.as_ref().map(|w| w.hwnd);
+    let cur_title = fg.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+
+    if let Some(exp) = expect {
+        if let Some(ref title_sub) = exp.window_title_contains {
+            if !cur_title.to_lowercase().contains(&title_sub.trim().to_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(ref text_sub) = exp.text_appeared {
+            let found = find_scoped(
+                uia,
+                topo,
+                &[],
+                None,
+                FindScope::Active,
+                None,
+                None,
+                text_sub,
+                None,
+                true,
+                1,
+            )
+            .map(|(m, _)| !m.is_empty())
+            .unwrap_or(false);
+            if !found {
+                return false;
+            }
+        }
+        if exp.pixel_changed == Some(true) {
+            let changed = pre
+                .roi
+                .and_then(|r| capture_rect(r).ok().map(|f| Some(f.pixel_hash) != pre.roi_hash))
+                .unwrap_or(false);
+            if !changed {
+                return false;
+            }
+        }
+        if exp.uia_changed == Some(true) {
+            let cur_sig = cur_hwnd.and_then(|h| {
+                uia.snapshot(h, 120, 10, 350).ok().map(|(nodes, _)| {
+                    let mut acc = nodes.len() as u64;
+                    for n in &nodes {
+                        acc = acc
+                            .wrapping_mul(31)
+                            .wrapping_add(n.bounds.x as u64 ^ n.bounds.y as u64);
+                    }
+                    acc
+                })
+            });
+            if cur_hwnd == pre.fg_hwnd && cur_sig == pre.uia_sig {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Chế độ verify=true mặc định: xác nhận có thay đổi cửa sổ hoặc pixel quanh vùng tương tác
+    if cur_hwnd != pre.fg_hwnd || cur_title != pre.fg_title {
+        return true;
+    }
+    if let (Some(r), Some(prev_hash)) = (pre.roi, pre.roi_hash) {
+        if let Ok(after) = capture_rect(r) {
+            if after.pixel_hash != prev_hash {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Chạy chế độ Dry-Run: kiểm tra OWASP + vẽ toàn bộ lộ trình màu hổ phách lên Overlay mà không gửi input thật
 fn preview_dry_run(
     steps: &[BatchStep],
     topo: &DisplayTopology,
     cached_nodes: &[UiNode],
+    cached_hwnd: Option<isize>,
     uia: &UiaWorker,
     overlay: &OverlayHandle,
     opts: &BatchOptions<'_>,
@@ -192,9 +624,11 @@ fn preview_dry_run(
     let start = Instant::now();
     let mut shapes: Vec<OverlayShape> = Vec::new();
     let mut logs: Vec<String> = Vec::with_capacity(steps.len());
+    let mut step_reports: Vec<StepReport> = Vec::with_capacity(steps.len());
     let amber = Some("#ffb300".to_string());
 
     for (idx, step) in steps.iter().enumerate() {
+        let s0 = Instant::now();
         match step {
             BatchStep::ClickPoint {
                 x,
@@ -212,13 +646,36 @@ fn preview_dry_run(
                             completed_steps: idx,
                             total_steps: steps.len(),
                             elapsed_ms: start.elapsed().as_millis() as u64,
+                            verified: None,
                             error: verdict.reason,
                             interrupted_reason: None,
+                            occluded_by: None,
+                            ambiguous: None,
+                            candidates: None,
+                            next_actions: Some(vec!["Xác nhận người dùng rồi truyền confirm_token='ALLOW_RISKY'".to_string()]),
+                            steps: step_reports,
                             logs,
                         };
                     }
                 }
                 let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
+                if let Err((msg, occ)) = validate_click_target(topo, px, py, None, false) {
+                    return BatchReport {
+                        status: "dry_run_failed".to_string(),
+                        completed_steps: idx,
+                        total_steps: steps.len(),
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        verified: None,
+                        error: Some(msg),
+                        interrupted_reason: None,
+                        occluded_by: occ,
+                        ambiguous: None,
+                        candidates: None,
+                        next_actions: None,
+                        steps: step_reports,
+                        logs,
+                    };
+                }
                 shapes.push(OverlayShape::Circle {
                     x: px,
                     y: py,
@@ -230,19 +687,56 @@ fn preview_dry_run(
                     y: py,
                     color: amber.clone(),
                 });
-                logs.push(format!("[dry-run] click_point({}, {})", px, py));
+                let detail = format!("[dry-run] click_point({}, {})", px, py);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
-            BatchStep::ClickNode { node_id, .. } => {
-                let Some(node) = cached_nodes.iter().find(|n| n.id == *node_id) else {
-                    return BatchReport {
-                        status: "dry_run_failed".to_string(),
-                        completed_steps: idx,
-                        total_steps: steps.len(),
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        error: Some(format!("Không tìm thấy node_id={} trong snapshot hiện tại", node_id)),
-                        interrupted_reason: None,
-                        logs,
-                    };
+            BatchStep::ClickNode {
+                node_id,
+                element_ref,
+                target,
+                anchor,
+                auto_rescan,
+                ..
+            } => {
+                let node = match resolve_node_with_rescan(
+                    uia,
+                    cached_nodes,
+                    cached_hwnd,
+                    *node_id,
+                    element_ref.as_deref(),
+                    target.as_ref(),
+                    *auto_rescan,
+                ) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return BatchReport {
+                            status: "dry_run_failed".to_string(),
+                            completed_steps: idx,
+                            total_steps: steps.len(),
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            verified: None,
+                            error: Some(e),
+                            interrupted_reason: None,
+                            occluded_by: None,
+                            ambiguous: None,
+                            candidates: None,
+                            next_actions: Some(vec![
+                                "desktop_observe(uia_mode='full')".to_string(),
+                                "desktop_find(query=..., scope='all_visible')".to_string(),
+                            ]),
+                            steps: step_reports,
+                            logs,
+                        };
+                    }
                 };
                 let verdict = assess_ui_target(&node.name);
                 if verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
@@ -251,8 +745,14 @@ fn preview_dry_run(
                         completed_steps: idx,
                         total_steps: steps.len(),
                         elapsed_ms: start.elapsed().as_millis() as u64,
+                        verified: None,
                         error: verdict.reason,
                         interrupted_reason: None,
+                        occluded_by: None,
+                        ambiguous: None,
+                        candidates: None,
+                        next_actions: None,
+                        steps: step_reports,
                         logs,
                     };
                 }
@@ -260,17 +760,28 @@ fn preview_dry_run(
                     bounds: node.bounds,
                     color: amber.clone(),
                 });
-                let (cx, cy) = node.bounds.center();
-                logs.push(format!(
-                    "[dry-run] click_node(#{} '{}' @ {},{})",
-                    node_id, node.name, cx, cy
-                ));
+                let (cx, cy) = compute_anchor_point(node.bounds, *anchor);
+                let detail = format!("[dry-run] click_node(#{} '{}' @ {},{})", node.id, node.name, cx, cy);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::ClickQuery {
                 query,
                 role,
+                scope,
+                target_window,
                 use_ocr,
                 monitor_index,
+                min_score,
+                allow_ambiguous,
                 ..
             } => {
                 let verdict = assess_ui_target(query);
@@ -280,27 +791,67 @@ fn preview_dry_run(
                         completed_steps: idx,
                         total_steps: steps.len(),
                         elapsed_ms: start.elapsed().as_millis() as u64,
+                        verified: None,
                         error: verdict.reason,
                         interrupted_reason: None,
+                        occluded_by: None,
+                        ambiguous: None,
+                        candidates: None,
+                        next_actions: None,
+                        steps: step_reports,
                         logs,
                     };
                 }
-                let bounds = topo
-                    .monitor_by_index(*monitor_index)
-                    .map(|m| m.bounds)
-                    .unwrap_or(topo.virtual_bounds);
-                let active_hwnd = window::get_active_window().map(|w| w.hwnd);
-                match find_hybrid(uia, cached_nodes, active_hwnd, bounds, query, role.as_deref(), *use_ocr) {
+                match find_scoped(
+                    uia,
+                    topo,
+                    cached_nodes,
+                    cached_hwnd,
+                    *scope,
+                    target_window.as_deref(),
+                    *monitor_index,
+                    query,
+                    role.as_deref(),
+                    *use_ocr,
+                    8,
+                ) {
                     Ok((matches, _)) if !matches.is_empty() => {
+                        if let Some(reason) = evaluate_ambiguity(&matches, *min_score, *allow_ambiguous) {
+                            return BatchReport {
+                                status: "ambiguous".to_string(),
+                                completed_steps: idx,
+                                total_steps: steps.len(),
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                                verified: None,
+                                error: Some(reason),
+                                interrupted_reason: None,
+                                occluded_by: None,
+                                ambiguous: Some(true),
+                                candidates: Some(matches.into_iter().take(3).collect()),
+                                next_actions: Some(vec!["Chọn đúng ref hoặc role từ candidates rồi gọi lại".to_string()]),
+                                steps: step_reports,
+                                logs,
+                            };
+                        }
                         let top = &matches[0];
                         shapes.push(OverlayShape::Box {
                             bounds: top.bounds,
                             color: amber.clone(),
                         });
-                        logs.push(format!(
+                        let detail = format!(
                             "[dry-run] click_query('{}' -> {} '{}' @ {:?})",
                             query, top.source, top.text, top.center
-                        ));
+                        );
+                        logs.push(detail.clone());
+                        step_reports.push(StepReport {
+                            index: idx,
+                            op: step.op_name().to_string(),
+                            status: "dry_run".to_string(),
+                            verified: None,
+                            elapsed_ms: s0.elapsed().as_millis() as u64,
+                            detail,
+                            occluded_by: None,
+                        });
                     }
                     Ok(_) => {
                         return BatchReport {
@@ -308,8 +859,14 @@ fn preview_dry_run(
                             completed_steps: idx,
                             total_steps: steps.len(),
                             elapsed_ms: start.elapsed().as_millis() as u64,
+                            verified: None,
                             error: Some(format!("Không tìm thấy mục tiêu khớp '{}'", query)),
                             interrupted_reason: None,
+                            occluded_by: None,
+                            ambiguous: None,
+                            candidates: None,
+                            next_actions: Some(vec!["Thử scope='all_visible' hoặc desktop_observe(image_mode='roi')".to_string()]),
+                            steps: step_reports,
                             logs,
                         };
                     }
@@ -319,35 +876,75 @@ fn preview_dry_run(
                             completed_steps: idx,
                             total_steps: steps.len(),
                             elapsed_ms: start.elapsed().as_millis() as u64,
+                            verified: None,
                             error: Some(e),
                             interrupted_reason: None,
+                            occluded_by: None,
+                            ambiguous: None,
+                            candidates: None,
+                            next_actions: None,
+                            steps: step_reports,
                             logs,
                         };
                     }
                 }
             }
-            BatchStep::SetNodeValue { node_id, text, .. } => {
-                let Some(node) = cached_nodes.iter().find(|n| n.id == *node_id) else {
-                    return BatchReport {
-                        status: "dry_run_failed".to_string(),
-                        completed_steps: idx,
-                        total_steps: steps.len(),
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        error: Some(format!("Không tìm thấy node_id={} trong snapshot hiện tại", node_id)),
-                        interrupted_reason: None,
-                        logs,
-                    };
+            BatchStep::SetNodeValue {
+                node_id,
+                element_ref,
+                target,
+                auto_rescan,
+                text,
+                ..
+            } => {
+                let node = match resolve_node_with_rescan(
+                    uia,
+                    cached_nodes,
+                    cached_hwnd,
+                    *node_id,
+                    element_ref.as_deref(),
+                    target.as_ref(),
+                    *auto_rescan,
+                ) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return BatchReport {
+                            status: "dry_run_failed".to_string(),
+                            completed_steps: idx,
+                            total_steps: steps.len(),
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            verified: None,
+                            error: Some(e),
+                            interrupted_reason: None,
+                            occluded_by: None,
+                            ambiguous: None,
+                            candidates: None,
+                            next_actions: Some(vec!["desktop_observe(uia_mode='full')".to_string()]),
+                            steps: step_reports,
+                            logs,
+                        };
+                    }
                 };
                 shapes.push(OverlayShape::Box {
                     bounds: node.bounds,
                     color: amber.clone(),
                 });
-                logs.push(format!(
+                let detail = format!(
                     "[dry-run] set_node_value(#{} '{}', {} chars)",
-                    node_id,
+                    node.id,
                     node.name,
                     text.chars().count()
-                ));
+                );
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::Drag {
                 from_x,
@@ -369,7 +966,17 @@ fn preview_dry_run(
                     },
                     color: amber.clone(),
                 });
-                logs.push(format!("[dry-run] drag({},{})->({},{})", sx, sy, ex, ey));
+                let detail = format!("[dry-run] drag({},{})->({},{})", sx, sy, ex, ey);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::Move {
                 x,
@@ -383,7 +990,17 @@ fn preview_dry_run(
                     y: py,
                     color: amber.clone(),
                 });
-                logs.push(format!("[dry-run] move({}, {})", px, py));
+                let detail = format!("[dry-run] move({}, {})", px, py);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::Scroll {
                 x,
@@ -393,32 +1010,102 @@ fn preview_dry_run(
                 monitor_index,
             } => {
                 let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                logs.push(format!("[dry-run] scroll({}, {} delta={})", px, py, delta));
+                let detail = format!("[dry-run] scroll({}, {} delta={})", px, py, delta);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::TypeText { text } => {
-                logs.push(format!("[dry-run] type_text({} chars)", text.chars().count()));
+                let detail = format!("[dry-run] type_text({} chars)", text.chars().count());
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::PressKey { chord } => {
-                logs.push(format!("[dry-run] press_key({:?})", chord));
+                let detail = format!("[dry-run] press_key({:?})", chord);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::ClipboardPaste { text } => {
-                logs.push(format!("[dry-run] clipboard_paste({} chars)", text.chars().count()));
+                let detail = format!("[dry-run] clipboard_paste({} chars)", text.chars().count());
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::FocusWindow { target } => {
-                logs.push(format!("[dry-run] focus_window('{}')", target));
+                let detail = format!("[dry-run] focus_window('{}')", target);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::Wait { ms } => {
-                logs.push(format!("[dry-run] wait({}ms)", ms));
+                let detail = format!("[dry-run] wait({}ms)", ms);
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
             BatchStep::WaitFor {
                 condition,
                 target,
                 timeout_ms,
             } => {
-                logs.push(format!(
+                let detail = format!(
                     "[dry-run] wait_for({:?}, {:?}, {}ms)",
                     condition, target, timeout_ms
-                ));
+                );
+                logs.push(detail.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "dry_run".to_string(),
+                    verified: None,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail,
+                    occluded_by: None,
+                });
             }
         }
     }
@@ -432,13 +1119,25 @@ fn preview_dry_run(
         completed_steps: steps.len(),
         total_steps: steps.len(),
         elapsed_ms: start.elapsed().as_millis() as u64,
+        verified: None,
         error: None,
         interrupted_reason: None,
+        occluded_by: None,
+        ambiguous: None,
+        candidates: None,
+        next_actions: None,
+        steps: step_reports,
         logs,
     }
 }
 
-/// Thực thi chuỗi tối đa 25 bước liên tiếp với tốc độ cao và đầy đủ hàng rào bảo vệ
+enum StepErr {
+    Failed(String, Option<Vec<String>>),
+    Occluded(String, OccludedBy),
+    Ambiguous(String, Vec<FoundMatch>),
+}
+
+/// Thực thi chuỗi tối đa 25 bước liên tiếp với tốc độ cao, hit-test, act->verify và đầy đủ hàng rào bảo vệ
 pub fn execute_batch(
     steps: &[BatchStep],
     topo: &DisplayTopology,
@@ -455,11 +1154,19 @@ pub fn execute_batch(
             completed_steps: 0,
             total_steps: steps.len(),
             elapsed_ms: 0,
+            verified: None,
             error: Some("act_batch yêu cầu từ 1 đến 25 bước".to_string()),
             interrupted_reason: None,
+            occluded_by: None,
+            ambiguous: None,
+            candidates: None,
+            next_actions: None,
+            steps: Vec::new(),
             logs: Vec::new(),
         };
     }
+
+    let cached_hwnd = fence.and_then(|f| f.expected_hwnd);
 
     // Kiểm tra topology hash của DisplayFrameFence trước cả dry-run
     if let Some(f) = fence {
@@ -470,11 +1177,17 @@ pub fn execute_batch(
                     completed_steps: 0,
                     total_steps: steps.len(),
                     elapsed_ms: 0,
+                    verified: None,
                     error: Some(
                         "Bố cục màn hình/DPI đã thay đổi so với frame_id trước. Hãy observe lại."
                             .to_string(),
                     ),
                     interrupted_reason: None,
+                    occluded_by: None,
+                    ambiguous: None,
+                    candidates: None,
+                    next_actions: Some(vec!["desktop_observe(uia_mode='full')".to_string()]),
+                    steps: Vec::new(),
                     logs: Vec::new(),
                 };
             }
@@ -482,7 +1195,7 @@ pub fn execute_batch(
     }
 
     if opts.dry_run {
-        return preview_dry_run(steps, topo, cached_nodes, uia, overlay, opts);
+        return preview_dry_run(steps, topo, cached_nodes, cached_hwnd, uia, overlay, opts);
     }
 
     // Chuẩn Skydive: chỉ chặn bắt đầu batch mới khi người dùng đã bấm Double-Esc khóa cứng
@@ -492,23 +1205,37 @@ pub fn execute_batch(
             completed_steps: 0,
             total_steps: steps.len(),
             elapsed_ms: 0,
+            verified: None,
             error: Some(format!(
                 "Hệ thống đang tạm khóa ({}). Gọi safety_control(action=\"reset\") sau khi người dùng sẵn sàng.",
                 reason
             )),
             interrupted_reason: Some(reason.to_string()),
+            occluded_by: None,
+            ambiguous: None,
+            candidates: None,
+            next_actions: Some(vec!["safety_control(action='reset')".to_string()]),
+            steps: Vec::new(),
             logs: Vec::new(),
         };
     }
 
     let canvas: Rect = topo.virtual_bounds;
     let mut logs = Vec::with_capacity(steps.len());
+    let mut step_reports = Vec::with_capacity(steps.len());
     let mut completed = 0usize;
-    let mut current_expected_hwnd = fence.and_then(|f| f.expected_hwnd);
+    let mut current_expected_hwnd = cached_hwnd;
+    let batch_pre = if opts.expect.is_some() {
+        let need_uia = opts.expect.as_ref().and_then(|e| e.uia_changed) == Some(true);
+        Some(capture_pre_verify(topo, uia, None, need_uia))
+    } else {
+        None
+    };
 
     watchdog::begin_batch_guard(opts.abort_on_mouse_move);
 
     for (idx, step) in steps.iter().enumerate() {
+        let step_start = Instant::now();
         // Kiểm tra ngắt tức thì từ Double-Esc hoặc người dùng chạm chuột/phím
         if let Some(reason) = watchdog::check_interrupted() {
             watchdog::end_batch_guard();
@@ -517,8 +1244,14 @@ pub fn execute_batch(
                 completed_steps: completed,
                 total_steps: steps.len(),
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                verified: Some(false),
                 error: Some(format!("Dừng khẩn cấp tại bước {}: {}", idx + 1, reason)),
                 interrupted_reason: Some(reason.to_string()),
+                occluded_by: None,
+                ambiguous: None,
+                candidates: None,
+                next_actions: Some(vec!["safety_control(action='reset')".to_string()]),
+                steps: step_reports,
                 logs,
             };
         }
@@ -526,7 +1259,7 @@ pub fn execute_batch(
         // Trong chế độ strict, kiểm tra cửa sổ foreground không bị nhảy đột ngột
         if opts.fence_mode == FenceMode::Strict && !opts.background {
             if let Some(exp_hwnd) = current_expected_hwnd {
-                if !matches!(step, BatchStep::FocusWindow { .. }) {
+                if !matches!(step, BatchStep::FocusWindow { .. } | BatchStep::ClickQuery { .. }) {
                     if let Some(fg) = window::get_active_window() {
                         if fg.hwnd != exp_hwnd {
                             watchdog::end_batch_guard();
@@ -535,6 +1268,7 @@ pub fn execute_batch(
                                 completed_steps: completed,
                                 total_steps: steps.len(),
                                 elapsed_ms: start.elapsed().as_millis() as u64,
+                                verified: Some(false),
                                 error: Some(format!(
                                     "DisplayFrameFence (strict): Cửa sổ foreground đổi sang '{}' ({}) tại bước {}",
                                     fg.title,
@@ -542,6 +1276,18 @@ pub fn execute_batch(
                                     idx + 1
                                 )),
                                 interrupted_reason: None,
+                                occluded_by: Some(OccludedBy {
+                                    hwnd: fg.hwnd,
+                                    hwnd_hex: fg.hwnd_hex,
+                                    title: fg.title,
+                                    process: fg.process_name,
+                                }),
+                                ambiguous: None,
+                                candidates: None,
+                                next_actions: Some(vec![
+                                    "Thêm op='focus_window' hoặc gọi desktop_observe lại".to_string(),
+                                ]),
+                                steps: step_reports,
                                 logs,
                             };
                         }
@@ -550,7 +1296,7 @@ pub fn execute_batch(
             }
         }
 
-        let step_result: Result<String, String> = match step {
+        let step_result: Result<(String, Option<bool>), StepErr> = match step {
             BatchStep::ClickPoint {
                 x,
                 y,
@@ -559,193 +1305,374 @@ pub fn execute_batch(
                 button,
                 count,
                 target_label,
+                check_occlusion,
             } => {
+                let mut blocked_reason = None;
                 if let Some(lbl) = target_label {
                     let verdict = assess_ui_target(lbl);
                     if verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
-                        Err(verdict
-                            .reason
-                            .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
-                    } else if opts.background {
-                        let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                        if opts.highlight {
-                            overlay.flash_point(canvas, px, py);
-                        }
-                        match uia.try_invoke_at_point(px, py) {
-                            Ok(true) => Ok(format!("bg_invoke_point({}, {})", px, py)),
-                            _ => Err(format!(
-                                "Chế độ background: điểm ({},{}) không hỗ trợ UIA InvokePattern (tắt background=false nếu cho phép di chuột)",
-                                px, py
-                            )),
-                        }
-                    } else {
-                        let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                        if opts.highlight {
-                            overlay.flash_point(canvas, px, py);
-                        }
-                        click_physical(topo, px, py, *button, *count)
-                            .map(|_| format!("click_point({}, {})", px, py))
+                        blocked_reason = Some(
+                            verdict
+                                .reason
+                                .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()),
+                        );
                     }
+                }
+                if let Some(reason) = blocked_reason {
+                    Err(StepErr::Failed(reason, None))
                 } else {
                     let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                    if opts.highlight {
-                        overlay.flash_point(canvas, px, py);
-                    }
-                    if opts.background {
-                        match uia.try_invoke_at_point(px, py) {
-                            Ok(true) => Ok(format!("bg_invoke_point({}, {})", px, py)),
-                            _ => Err(format!(
-                                "Chế độ background: điểm ({},{}) không hỗ trợ UIA InvokePattern",
-                                px, py
-                            )),
+                    let do_occ = check_occlusion.unwrap_or(opts.fence_mode == FenceMode::Strict);
+                    match validate_click_target(topo, px, py, current_expected_hwnd, do_occ && !opts.background) {
+                        Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
+                        Err((msg, None)) => Err(StepErr::Failed(msg, None)),
+                        Ok(()) => {
+                            let pre = if opts.verify {
+                                Some(capture_pre_verify(topo, uia, Some((px, py)), false))
+                            } else {
+                                None
+                            };
+                            if opts.highlight {
+                                overlay.flash_point(canvas, px, py);
+                            }
+                            let exec_res = if opts.background {
+                                match uia.try_invoke_at_point(px, py) {
+                                    Ok(true) => Ok(format!("bg_invoke_point({}, {})", px, py)),
+                                    _ => Err(StepErr::Failed(
+                                        format!(
+                                            "Chế độ background: điểm ({},{}) không hỗ trợ UIA InvokePattern (tắt background=false nếu cho phép di chuột)",
+                                            px, py
+                                        ),
+                                        None,
+                                    )),
+                                }
+                            } else {
+                                click_physical(topo, px, py, *button, *count)
+                                    .map(|_| format!("click_point({}, {})", px, py))
+                                    .map_err(|e| StepErr::Failed(e, None))
+                            };
+                            exec_res.map(|msg| {
+                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                (msg, v)
+                            })
                         }
-                    } else {
-                        click_physical(topo, px, py, *button, *count)
-                            .map(|_| format!("click_point({}, {})", px, py))
                     }
                 }
             }
             BatchStep::ClickNode {
                 node_id,
+                element_ref,
+                target,
+                anchor,
+                auto_rescan,
                 button,
                 count,
                 prefer_invoke,
             } => {
-                if let Some(node) = cached_nodes.iter().find(|n| n.id == *node_id) {
-                    let verdict = assess_ui_target(&node.name);
-                    if verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
-                        Err(verdict
-                            .reason
-                            .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
-                    } else {
-                        let (cx, cy) = node.bounds.center();
-                        if opts.highlight {
-                            overlay.flash_box(canvas, node.bounds);
-                        }
-                        let try_invoke = *prefer_invoke || opts.background;
-                        let mut invoked = false;
-                        if try_invoke && *count == 1 && matches!(button, MouseButton::Left) {
-                            invoked = uia.try_invoke_at_point(cx, cy).unwrap_or(false);
-                        }
-                        if invoked {
-                            Ok(format!("invoke_node(#{} '{}')", node_id, node.name))
-                        } else if opts.background {
-                            Err(format!(
-                                "Chế độ background: node #{} '{}' không hỗ trợ UIA InvokePattern (tắt background=false để dùng chuột)",
-                                node_id, node.name
+                match resolve_node_with_rescan(
+                    uia,
+                    cached_nodes,
+                    current_expected_hwnd,
+                    *node_id,
+                    element_ref.as_deref(),
+                    target.as_ref(),
+                    *auto_rescan,
+                ) {
+                    Ok(node) => {
+                        let verdict = assess_ui_target(&node.name);
+                        if verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
+                            Err(StepErr::Failed(
+                                verdict
+                                    .reason
+                                    .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()),
+                                None,
                             ))
                         } else {
-                            click_physical(topo, cx, cy, *button, *count).map(|_| {
-                                format!("click_node(#{} '{}' @ {},{})", node_id, node.name, cx, cy)
-                            })
+                            let (cx, cy) = compute_anchor_point(node.bounds, *anchor);
+                            let node_hwnd = if node.hwnd != 0 {
+                                Some(node.hwnd)
+                            } else {
+                                current_expected_hwnd
+                            };
+                            let try_invoke = *prefer_invoke || opts.background;
+                            if opts.highlight {
+                                overlay.flash_box(canvas, node.bounds);
+                            }
+                            let pre = if opts.verify {
+                                Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
+                            } else {
+                                None
+                            };
+
+                            let mut invoked = false;
+                            if try_invoke && *count == 1 && matches!(button, MouseButton::Left) {
+                                invoked = uia.try_invoke_at_point(cx, cy).unwrap_or(false);
+                            }
+                            if invoked {
+                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                Ok((format!("invoke_node(#{} '{}')", node.id, node.name), v))
+                            } else if opts.background {
+                                Err(StepErr::Failed(
+                                    format!(
+                                        "Chế độ background: node #{} '{}' không hỗ trợ UIA InvokePattern (tắt background=false để dùng chuột)",
+                                        node.id, node.name
+                                    ),
+                                    None,
+                                ))
+                            } else {
+                                match validate_click_target(topo, cx, cy, node_hwnd, true) {
+                                    Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
+                                    Err((msg, None)) => Err(StepErr::Failed(msg, None)),
+                                    Ok(()) => click_physical(topo, cx, cy, *button, *count)
+                                        .map(|_| {
+                                            let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                            (
+                                                format!(
+                                                    "click_node(#{} '{}' [{}] @ {},{})",
+                                                    node.id, node.name, node.stable_ref, cx, cy
+                                                ),
+                                                v,
+                                            )
+                                        })
+                                        .map_err(|e| StepErr::Failed(e, None)),
+                                }
+                            }
                         }
                     }
-                } else {
-                    Err(format!(
-                        "Không tìm thấy node_id={} trong snapshot hiện tại. Hãy gọi desktop_observe hoặc desktop_find.",
-                        node_id
-                    ))
+                    Err(e) => Err(StepErr::Failed(
+                        e,
+                        Some(vec![
+                            "desktop_observe(uia_mode='full')".to_string(),
+                            "desktop_find(query=..., scope='all_visible')".to_string(),
+                        ]),
+                    )),
                 }
             }
             BatchStep::ClickQuery {
                 query,
                 role,
+                scope,
+                target_window,
+                auto_focus,
                 use_ocr,
                 monitor_index,
+                anchor,
+                min_score,
+                allow_ambiguous,
+                retries,
                 button,
                 count,
             } => {
                 let q_verdict = assess_ui_target(query);
                 if q_verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
-                    Err(q_verdict
-                        .reason
-                        .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
+                    Err(StepErr::Failed(
+                        q_verdict
+                            .reason
+                            .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()),
+                        None,
+                    ))
                 } else {
-                    let bounds = topo
-                        .monitor_by_index(*monitor_index)
-                        .map(|m| m.bounds)
-                        .unwrap_or(topo.virtual_bounds);
-                    let active_hwnd = window::get_active_window().map(|w| w.hwnd);
-                    // Quét mới trực tiếp trên cửa sổ active để luôn trúng phần tử sau các bước trước đó
-                    match find_hybrid(uia, &[], active_hwnd, bounds, query, role.as_deref(), *use_ocr) {
-                        Ok((matches, _)) if !matches.is_empty() => {
-                            let top = &matches[0];
-                            let t_verdict = assess_ui_target(&top.text);
-                            if t_verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
-                                Err(t_verdict
-                                    .reason
-                                    .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
-                            } else {
-                                let [cx, cy] = top.center;
-                                if opts.highlight {
-                                    overlay.flash_box(canvas, top.bounds);
+                    let max_attempts = (*retries).min(3) + 1;
+                    let mut final_matches: Vec<FoundMatch> = Vec::new();
+                    let mut find_err: Option<String> = None;
+
+                    for attempt in 0..max_attempts {
+                        match find_scoped(
+                            uia,
+                            topo,
+                            &[],
+                            None,
+                            *scope,
+                            target_window.as_deref(),
+                            *monitor_index,
+                            query,
+                            role.as_deref(),
+                            *use_ocr,
+                            8,
+                        ) {
+                            Ok((m, _)) => {
+                                final_matches = m;
+                                find_err = None;
+                                if !final_matches.is_empty()
+                                    && final_matches[0].score >= *min_score
+                                {
+                                    break;
                                 }
-                                if opts.background {
-                                    match uia.try_invoke_at_point(cx, cy) {
-                                        Ok(true) => Ok(format!(
-                                            "bg_click_query('{}' -> {} '{}' @ {},{})",
-                                            query, top.source, top.text, cx, cy
-                                        )),
-                                        _ => Err(format!(
+                            }
+                            Err(e) => {
+                                find_err = Some(e);
+                            }
+                        }
+                        if attempt + 1 < max_attempts {
+                            thread::sleep(Duration::from_millis(120 * (attempt as u64 + 1)));
+                        }
+                    }
+
+                    if let Some(e) = find_err {
+                        Err(StepErr::Failed(e, None))
+                    } else if final_matches.is_empty() {
+                        Err(StepErr::Failed(
+                            format!("click_query không tìm thấy mục tiêu khớp '{}'", query),
+                            Some(vec![
+                                "desktop_find(query=..., scope='all_visible')".to_string(),
+                                "desktop_observe(image_mode='roi')".to_string(),
+                            ]),
+                        ))
+                    } else if let Some(reason) =
+                        evaluate_ambiguity(&final_matches, *min_score, *allow_ambiguous)
+                    {
+                        Err(StepErr::Ambiguous(
+                            reason,
+                            final_matches.into_iter().take(3).collect(),
+                        ))
+                    } else {
+                        let top = &final_matches[0];
+                        let t_verdict = assess_ui_target(&top.text);
+                        if t_verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
+                            Err(StepErr::Failed(
+                                t_verdict
+                                    .reason
+                                    .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()),
+                                None,
+                            ))
+                        } else {
+                            // Nếu phần tử nằm ở cửa sổ nền và bật auto_focus, đưa cửa sổ đó lên trước khi bấm
+                            if *auto_focus && !opts.background {
+                                if let Some(mh) = top.hwnd {
+                                    let active_h = window::get_active_window().map(|w| w.hwnd);
+                                    if active_h != Some(mh) {
+                                        if let Ok(focused) = window::focus_window(mh) {
+                                            current_expected_hwnd = Some(focused.hwnd);
+                                        }
+                                    } else {
+                                        current_expected_hwnd = Some(mh);
+                                    }
+                                }
+                            }
+
+                            let (cx, cy) = compute_anchor_point(top.bounds, *anchor);
+                            if opts.highlight {
+                                overlay.flash_box(canvas, top.bounds);
+                            }
+                            let pre = if opts.verify {
+                                Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
+                            } else {
+                                None
+                            };
+
+                            if opts.background {
+                                match uia.try_invoke_at_point(cx, cy) {
+                                    Ok(true) => {
+                                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                        Ok((
+                                            format!(
+                                                "bg_click_query('{}' -> {} '{}' @ {},{})",
+                                                query, top.source, top.text, cx, cy
+                                            ),
+                                            v,
+                                        ))
+                                    }
+                                    _ => Err(StepErr::Failed(
+                                        format!(
                                             "Chế độ background: '{}' không hỗ trợ UIA InvokePattern",
                                             top.text
-                                        )),
-                                    }
-                                } else {
-                                    click_physical(topo, cx, cy, *button, *count).map(|_| {
-                                        format!(
-                                            "click_query('{}' -> {} '{}' @ {},{})",
-                                            query, top.source, top.text, cx, cy
-                                        )
-                                    })
+                                        ),
+                                        None,
+                                    )),
+                                }
+                            } else {
+                                match validate_click_target(topo, cx, cy, top.hwnd, true) {
+                                    Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
+                                    Err((msg, None)) => Err(StepErr::Failed(msg, None)),
+                                    Ok(()) => click_physical(topo, cx, cy, *button, *count)
+                                        .map(|_| {
+                                            let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                            (
+                                                format!(
+                                                    "click_query('{}' -> {} '{}' @ {},{})",
+                                                    query, top.source, top.text, cx, cy
+                                                ),
+                                                v,
+                                            )
+                                        })
+                                        .map_err(|e| StepErr::Failed(e, None)),
                                 }
                             }
                         }
-                        Ok(_) => Err(format!("click_query không tìm thấy mục tiêu khớp '{}'", query)),
-                        Err(e) => Err(e),
                     }
                 }
             }
             BatchStep::SetNodeValue {
                 node_id,
+                element_ref,
+                target,
+                auto_rescan,
                 text,
                 fallback_to_input,
             } => {
-                if let Some(node) = cached_nodes.iter().find(|n| n.id == *node_id) {
-                    let (cx, cy) = node.bounds.center();
-                    if opts.highlight {
-                        overlay.flash_box(canvas, node.bounds);
-                    }
-                    match uia.try_set_value_at_point(cx, cy, text.clone()) {
-                        Ok(true) => Ok(format!(
-                            "set_node_value(#{} '{}', {} chars via UIA)",
-                            node_id,
-                            node.name,
-                            text.chars().count()
-                        )),
-                        _ if *fallback_to_input && !opts.background => {
-                            click_physical(topo, cx, cy, MouseButton::Left, 1)
-                                .and_then(|_| press_key_chord(&["Ctrl".to_string(), "a".to_string()]))
-                                .and_then(|_| type_unicode_text(text))
-                                .map(|_| {
+                match resolve_node_with_rescan(
+                    uia,
+                    cached_nodes,
+                    current_expected_hwnd,
+                    *node_id,
+                    element_ref.as_deref(),
+                    target.as_ref(),
+                    *auto_rescan,
+                ) {
+                    Ok(node) => {
+                        let (cx, cy) = node.bounds.center();
+                        if opts.highlight {
+                            overlay.flash_box(canvas, node.bounds);
+                        }
+                        let pre = if opts.verify {
+                            Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
+                        } else {
+                            None
+                        };
+                        match uia.try_set_value_at_point(cx, cy, text.clone()) {
+                            Ok(true) => {
+                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                Ok((
                                     format!(
-                                        "set_node_value(#{} '{}', {} chars via input fallback)",
-                                        node_id,
+                                        "set_node_value(#{} '{}', {} chars via UIA)",
+                                        node.id,
                                         node.name,
                                         text.chars().count()
-                                    )
-                                })
+                                    ),
+                                    v,
+                                ))
+                            }
+                            _ if *fallback_to_input && !opts.background => {
+                                click_physical(topo, cx, cy, MouseButton::Left, 1)
+                                    .and_then(|_| press_key_chord(&["Ctrl".to_string(), "a".to_string()]))
+                                    .and_then(|_| type_unicode_text(text))
+                                    .map(|_| {
+                                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                        (
+                                            format!(
+                                                "set_node_value(#{} '{}', {} chars via input fallback)",
+                                                node.id,
+                                                node.name,
+                                                text.chars().count()
+                                            ),
+                                            v,
+                                        )
+                                    })
+                                    .map_err(|e| StepErr::Failed(e, None))
+                            }
+                            _ => Err(StepErr::Failed(
+                                format!(
+                                    "Node #{} '{}' không hỗ trợ UIA ValuePattern (đặt fallback_to_input=true và background=false để gõ trực tiếp)",
+                                    node.id, node.name
+                                ),
+                                None,
+                            )),
                         }
-                        _ => Err(format!(
-                            "Node #{} '{}' không hỗ trợ UIA ValuePattern (đặt fallback_to_input=true và background=false để gõ trực tiếp)",
-                            node_id, node.name
-                        )),
                     }
-                } else {
-                    Err(format!(
-                        "Không tìm thấy node_id={} trong snapshot hiện tại",
-                        node_id
-                    ))
+                    Err(e) => Err(StepErr::Failed(
+                        e,
+                        Some(vec!["desktop_observe(uia_mode='full')".to_string()]),
+                    )),
                 }
             }
             BatchStep::Move {
@@ -755,7 +1682,12 @@ pub fn execute_batch(
                 monitor_index,
             } => {
                 let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                move_mouse_physical(topo, px, py).map(|_| format!("move({}, {})", px, py))
+                match validate_click_target(topo, px, py, None, false) {
+                    Err((msg, _)) => Err(StepErr::Failed(msg, None)),
+                    Ok(()) => move_mouse_physical(topo, px, py)
+                        .map(|_| (format!("move({}, {})", px, py), None))
+                        .map_err(|e| StepErr::Failed(e, None)),
+                }
             }
             BatchStep::Drag {
                 from_x,
@@ -769,19 +1701,34 @@ pub fn execute_batch(
             } => {
                 let (sx, sy) = resolve_xy(topo, *from_x, *from_y, *normalized, *monitor_index);
                 let (ex, ey) = resolve_xy(topo, *to_x, *to_y, *normalized, *monitor_index);
-                if opts.highlight {
-                    overlay.flash_box(
-                        canvas,
-                        Rect {
-                            x: sx.min(ex),
-                            y: sy.min(ey),
-                            width: (ex - sx).abs().max(8),
-                            height: (ey - sy).abs().max(8),
-                        },
-                    );
+                if let Err((msg, _)) = validate_click_target(topo, sx, sy, None, false)
+                    .and_then(|_| validate_click_target(topo, ex, ey, None, false))
+                {
+                    Err(StepErr::Failed(msg, None))
+                } else {
+                    if opts.highlight {
+                        overlay.flash_box(
+                            canvas,
+                            Rect {
+                                x: sx.min(ex),
+                                y: sy.min(ey),
+                                width: (ex - sx).abs().max(8),
+                                height: (ey - sy).abs().max(8),
+                            },
+                        );
+                    }
+                    let pre = if opts.verify {
+                        Some(capture_pre_verify(topo, uia, Some((ex, ey)), false))
+                    } else {
+                        None
+                    };
+                    drag_physical(topo, sx, sy, ex, ey, *button, *drag_steps)
+                        .map(|_| {
+                            let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                            (format!("drag({},{})->({},{})", sx, sy, ex, ey), v)
+                        })
+                        .map_err(|e| StepErr::Failed(e, None))
                 }
-                drag_physical(topo, sx, sy, ex, ey, *button, *drag_steps)
-                    .map(|_| format!("drag({},{})->({},{})", sx, sy, ex, ey))
             }
             BatchStep::Scroll {
                 x,
@@ -791,32 +1738,75 @@ pub fn execute_batch(
                 monitor_index,
             } => {
                 let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                scroll_physical(topo, px, py, *delta)
-                    .map(|_| format!("scroll({}, {} delta={})", px, py, delta))
+                match validate_click_target(topo, px, py, None, false) {
+                    Err((msg, _)) => Err(StepErr::Failed(msg, None)),
+                    Ok(()) => {
+                        let pre = if opts.verify {
+                            Some(capture_pre_verify(topo, uia, Some((px, py)), false))
+                        } else {
+                            None
+                        };
+                        scroll_physical(topo, px, py, *delta)
+                            .map(|_| {
+                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                (format!("scroll({}, {} delta={})", px, py, delta), v)
+                            })
+                            .map_err(|e| StepErr::Failed(e, None))
+                    }
+                }
             }
             BatchStep::TypeText { text } => {
-                type_unicode_text(text).map(|_| format!("type_text({} chars)", text.chars().count()))
+                let pre = if opts.verify {
+                    Some(capture_pre_verify(topo, uia, None, false))
+                } else {
+                    None
+                };
+                type_unicode_text(text)
+                    .map(|_| {
+                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                        (format!("type_text({} chars)", text.chars().count()), v)
+                    })
+                    .map_err(|e| StepErr::Failed(e, None))
             }
             BatchStep::PressKey { chord } => {
-                press_key_chord(chord).map(|_| format!("press_key({:?})", chord))
+                let pre = if opts.verify {
+                    Some(capture_pre_verify(topo, uia, None, false))
+                } else {
+                    None
+                };
+                press_key_chord(chord)
+                    .map(|_| {
+                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                        (format!("press_key({:?})", chord), v)
+                    })
+                    .map_err(|e| StepErr::Failed(e, None))
             }
-            BatchStep::ClipboardPaste { text } => clipboard::write_text(text).and_then(|n| {
-                thread::sleep(Duration::from_millis(20));
-                press_key_chord(&["Ctrl".to_string(), "v".to_string()])
-                    .map(|_| format!("clipboard_paste({} chars)", n))
-            }),
+            BatchStep::ClipboardPaste { text } => clipboard::write_text(text)
+                .and_then(|n| {
+                    thread::sleep(Duration::from_millis(20));
+                    press_key_chord(&["Ctrl".to_string(), "v".to_string()])
+                        .map(|_| (format!("clipboard_paste({} chars)", n), None))
+                })
+                .map_err(|e| StepErr::Failed(e, None)),
             BatchStep::FocusWindow { target } => match window::resolve_hwnd(target) {
-                Some(win) => window::focus_window(win.hwnd).map(|w| {
-                    current_expected_hwnd = Some(w.hwnd);
-                    thread::sleep(Duration::from_millis(60));
-                    format!("focus_window('{}')", w.title)
-                }),
-                None => Err(format!("Không tìm thấy cửa sổ khớp '{}'", target)),
+                Some(win) => window::focus_window(win.hwnd)
+                    .map(|w| {
+                        current_expected_hwnd = Some(w.hwnd);
+                        (
+                            format!("focus_window('{}' fg={})", w.title, w.is_foreground),
+                            Some(w.is_foreground),
+                        )
+                    })
+                    .map_err(|e| StepErr::Failed(e, None)),
+                None => Err(StepErr::Failed(
+                    format!("Không tìm thấy cửa sổ khớp '{}'", target),
+                    Some(vec!["window_manage(action='list')".to_string()]),
+                )),
             },
             BatchStep::Wait { ms } => {
                 let capped = (*ms).min(5000);
                 thread::sleep(Duration::from_millis(capped));
-                Ok(format!("wait({}ms)", capped))
+                Ok((format!("wait({}ms)", capped), None))
             }
             BatchStep::WaitFor {
                 condition,
@@ -833,29 +1823,115 @@ pub fn execute_batch(
                     80,
                 );
                 if let Some(reason) = out.interrupted_reason {
-                    Err(format!("interrupted: {}", reason))
+                    Err(StepErr::Failed(format!("interrupted: {}", reason), None))
                 } else if out.satisfied {
-                    Ok(format!("wait_for OK ({}ms): {}", out.elapsed_ms, out.detail))
+                    Ok((
+                        format!("wait_for OK ({}ms): {}", out.elapsed_ms, out.detail),
+                        Some(true),
+                    ))
                 } else {
-                    Err(out.detail)
+                    Err(StepErr::Failed(out.detail, None))
                 }
             }
         };
 
+        let step_ms = step_start.elapsed().as_millis() as u64;
         match step_result {
-            Ok(msg) => {
+            Ok((msg, verified)) => {
                 completed += 1;
-                logs.push(msg);
+                logs.push(msg.clone());
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "ok".to_string(),
+                    verified,
+                    elapsed_ms: step_ms,
+                    detail: msg,
+                    occluded_by: None,
+                });
             }
-            Err(err) => {
+            Err(StepErr::Occluded(err, occ)) => {
                 watchdog::end_batch_guard();
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "occluded".to_string(),
+                    verified: Some(false),
+                    elapsed_ms: step_ms,
+                    detail: err.clone(),
+                    occluded_by: Some(occ.clone()),
+                });
+                return BatchReport {
+                    status: "occluded".to_string(),
+                    completed_steps: completed,
+                    total_steps: steps.len(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    verified: Some(false),
+                    error: Some(format!("Bị che khuất tại bước {}: {}", idx + 1, err)),
+                    interrupted_reason: None,
+                    occluded_by: Some(occ),
+                    ambiguous: None,
+                    candidates: None,
+                    next_actions: Some(vec![
+                        "Gọi window_manage(action='focus', target=...) rồi thử lại".to_string(),
+                    ]),
+                    steps: step_reports,
+                    logs,
+                };
+            }
+            Err(StepErr::Ambiguous(err, candidates)) => {
+                watchdog::end_batch_guard();
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "ambiguous".to_string(),
+                    verified: Some(false),
+                    elapsed_ms: step_ms,
+                    detail: err.clone(),
+                    occluded_by: None,
+                });
+                return BatchReport {
+                    status: "ambiguous".to_string(),
+                    completed_steps: completed,
+                    total_steps: steps.len(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    verified: Some(false),
+                    error: Some(format!("Mục tiêu mơ hồ tại bước {}: {}", idx + 1, err)),
+                    interrupted_reason: None,
+                    occluded_by: None,
+                    ambiguous: Some(true),
+                    candidates: Some(candidates),
+                    next_actions: Some(vec![
+                        "Chọn đúng ref/role trong candidates hoặc đặt allow_ambiguous=true".to_string(),
+                    ]),
+                    steps: step_reports,
+                    logs,
+                };
+            }
+            Err(StepErr::Failed(err, hints)) => {
+                watchdog::end_batch_guard();
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "failed".to_string(),
+                    verified: Some(false),
+                    elapsed_ms: step_ms,
+                    detail: err.clone(),
+                    occluded_by: None,
+                });
                 return BatchReport {
                     status: "failed".to_string(),
                     completed_steps: completed,
                     total_steps: steps.len(),
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    verified: Some(false),
                     error: Some(format!("Lỗi tại bước {}: {}", idx + 1, err)),
                     interrupted_reason: watchdog::check_interrupted().map(|s| s.to_string()),
+                    occluded_by: None,
+                    ambiguous: None,
+                    candidates: None,
+                    next_actions: hints,
+                    steps: step_reports,
                     logs,
                 };
             }
@@ -864,13 +1940,138 @@ pub fn execute_batch(
 
     watchdog::end_batch_guard();
 
+    // Đánh giá tổng thể Act -> Verify nếu caller truyền expect hoặc verify=true
+    let batch_verified = if let (Some(pre), Some(exp)) = (batch_pre.as_ref(), opts.expect.as_ref()) {
+        Some(evaluate_post_verify(uia, topo, pre, Some(exp)))
+    } else if opts.verify {
+        let step_vs: Vec<bool> = step_reports.iter().filter_map(|s| s.verified).collect();
+        if step_vs.is_empty() {
+            None
+        } else {
+            Some(step_vs.iter().any(|&v| v))
+        }
+    } else {
+        None
+    };
+
     BatchReport {
         status: "completed".to_string(),
         completed_steps: completed,
         total_steps: steps.len(),
         elapsed_ms: start.elapsed().as_millis() as u64,
+        verified: batch_verified,
         error: None,
         interrupted_reason: None,
+        occluded_by: None,
+        ambiguous: None,
+        candidates: None,
+        next_actions: None,
+        steps: step_reports,
         logs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perception::uia::compute_stable_ref;
+
+    fn sample_match(text: &str, cx: i32, cy: i32, score: u32) -> FoundMatch {
+        FoundMatch {
+            source: "uia".to_string(),
+            node_id: Some(1),
+            element_ref: Some("ref_000000000001".to_string()),
+            role: "Button".to_string(),
+            text: text.to_string(),
+            bounds: Rect {
+                x: cx - 30,
+                y: cy - 15,
+                width: 60,
+                height: 30,
+            },
+            center: [cx, cy],
+            score,
+            hwnd: Some(100),
+            hwnd_hex: Some("0x64".to_string()),
+            window_title: Some("Demo".to_string()),
+            monitor_index: Some(0),
+            interactive: true,
+        }
+    }
+
+    #[test]
+    fn anchor_points_and_ambiguity_guard_work() {
+        let r = Rect { x: 100, y: 200, width: 100, height: 40 };
+        assert_eq!(compute_anchor_point(r, ClickAnchor::Center), (150, 220));
+        assert_eq!(compute_anchor_point(r, ClickAnchor::Left), (114, 220));
+        assert_eq!(compute_anchor_point(r, ClickAnchor::Right), (186, 220));
+        assert_eq!(compute_anchor_point(r, ClickAnchor::Top), (150, 208));
+        assert_eq!(compute_anchor_point(r, ClickAnchor::Bottom), (150, 232));
+
+        // Điểm thấp dưới ngưỡng min_score=70 phải báo mơ hồ
+        let low = vec![sample_match("Save", 100, 100, 62)];
+        assert!(evaluate_ambiguity(&low, 70, false).is_some());
+
+        // Hai nút khác vị trí trùng điểm 88 vs 86 phải báo mơ hồ khi allow_ambiguous=false
+        let tie = vec![
+            sample_match("Open", 100, 100, 88),
+            sample_match("Open Folder", 350, 100, 86),
+        ];
+        assert!(evaluate_ambiguity(&tie, 70, false).is_some());
+        assert!(evaluate_ambiguity(&tie, 70, true).is_none());
+
+        // Một kết quả điểm 95 vượt trội (cách biệt > 3) phải đi qua bình thường
+        let clear = vec![
+            sample_match("Submit", 100, 100, 95),
+            sample_match("Submit Form", 350, 100, 84),
+        ];
+        assert!(evaluate_ambiguity(&clear, 70, false).is_none());
+    }
+
+    #[test]
+    fn stable_ref_resolves_after_node_id_renumber_and_move() {
+        let ref_save = compute_stable_ref(42, "Button", "Save", "btn_save", 0);
+        let moved_nodes = vec![
+            UiNode {
+                id: 1,
+                stable_ref: compute_stable_ref(42, "Button", "Cancel", "btn_cancel", 0),
+                hwnd: 42,
+                role: "Button".into(),
+                name: "Cancel".into(),
+                automation_id: "btn_cancel".into(),
+                bounds: Rect { x: 10, y: 10, width: 60, height: 24 },
+                interactive: true,
+                enabled: true,
+                is_password: false,
+            },
+            UiNode {
+                id: 9,
+                stable_ref: ref_save.clone(),
+                hwnd: 42,
+                role: "Button".into(),
+                name: "Save".into(),
+                automation_id: "btn_save".into(),
+                bounds: Rect { x: 120, y: 24, width: 60, height: 24 },
+                interactive: true,
+                enabled: true,
+                is_password: false,
+            },
+        ];
+
+        // node_id cũ (=2) đã biến mất, nhưng stable_ref vẫn tìm trúng node #9 sau khi dịch tọa độ
+        let found = resolve_node_in_slice(&moved_nodes, Some(2), Some(&ref_save), None)
+            .expect("Phải tìm được bằng stable_ref");
+        assert_eq!(found.id, 9);
+        assert_eq!(found.name, "Save");
+
+        // Tìm theo target ngữ nghĩa {role, name}
+        let tgt = NodeTarget {
+            role: Some("Button".into()),
+            name: Some("Cancel".into()),
+            index: Some(0),
+        };
+        let found2 = resolve_node_in_slice(&moved_nodes, None, None, Some(&tgt))
+            .expect("Phải tìm được bằng target ngữ nghĩa");
+        assert_eq!(found2.id, 1);
     }
 }

@@ -90,7 +90,30 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     assert_eq!(init["result"]["serverInfo"]["name"], "vantage-mcp");
 
     let list = mcp.request("tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    // Xác nhận mọi tool đều có MCP annotations và desktop_act_batch mô tả chi tiết từng op
+    for t in tools {
+        assert!(
+            t.get("annotations").and_then(|a| a.get("readOnlyHint")).is_some(),
+            "Tool '{}' thiếu MCP annotations",
+            t["name"]
+        );
+    }
+    let batch_schema = tools
+        .iter()
+        .find(|t| t["name"] == "desktop_act_batch")
+        .unwrap();
+    assert!(
+        batch_schema["inputSchema"]["properties"]["steps"]["items"]["properties"]
+            .get("chord")
+            .is_some()
+    );
+    assert!(
+        batch_schema["inputSchema"]["properties"]["steps"]["items"]["properties"]
+            .get("ref")
+            .is_some()
+    );
 
     // === GATE 1: State Transitions (A -> B -> A) & Zero Leftover Artifacts ===
     // 1a. Clipboard round-trip tiếng Việt + TSV -> Empty -> Restore nguyên trạng
@@ -206,6 +229,115 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
         }),
     );
     assert!(err && bg_res["status"] == "failed");
+    assert!(bg_res["next_actions"].as_array().is_some());
+    assert_eq!(bg_res["steps"][0]["op"], "click_node");
+    assert_eq!(bg_res["steps"][0]["status"], "failed");
+
+    // 1h. Cross-window desktop_find v0.3 (scope='all_visible'): tìm được cửa sổ đang mở kể cả khi ở nền
+    let (err, wlist, _) = mcp.call_tool("window_manage", json!({ "action": "list" }));
+    assert!(!err);
+    let visible_win = wlist["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| {
+            !w["is_minimized"].as_bool().unwrap_or(true)
+                && !w["is_foreground"].as_bool().unwrap_or(false)
+                && w["title"].as_str().unwrap_or("").chars().count() >= 4
+        })
+        .or_else(|| {
+            wlist["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| !w["is_minimized"].as_bool().unwrap_or(true))
+        });
+    if let Some(target_w) = visible_win {
+        let title_str = target_w["title"].as_str().unwrap();
+        let query_slice: String = title_str.chars().take(18).collect();
+        let (err, find_all, _) = mcp.call_tool(
+            "desktop_find",
+            json!({
+                "query": query_slice,
+                "scope": "all_visible",
+                "use_ocr": false,
+                "highlight": false
+            }),
+        );
+        assert!(!err, "desktop_find(all_visible) lỗi: {:?}", find_all);
+        assert!(
+            find_all["count"].as_u64().unwrap_or(0) >= 1,
+            "desktop_find(all_visible) phải tìm thấy cửa sổ '{}', resp={:?}",
+            title_str,
+            find_all
+        );
+        let first_m = &find_all["matches"][0];
+        assert!(first_m.get("hwnd").is_some());
+        assert!(first_m.get("window_title").is_some());
+        assert!(first_m.get("monitor_index").is_some());
+        assert!(
+            first_m["ref"]
+                .as_str()
+                .map(|r| r.starts_with("ref_"))
+                .unwrap_or(false)
+        );
+    }
+
+    // 1i. Act -> Verify + Per-step report v0.3: xác nhận đúng verified=true vs verified=false
+    let (err, act_win, _) = mcp.call_tool("window_manage", json!({ "action": "active" }));
+    assert!(!err);
+    let active_title = act_win["active_window"]["title"].as_str().unwrap_or("");
+    if !active_title.is_empty() {
+        let prefix: String = active_title.chars().take(12).collect();
+        let (err, v_ok, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "verify": true,
+                "highlight": false,
+                "expect": { "window_title_contains": prefix },
+                "steps": [{ "op": "wait", "ms": 10 }]
+            }),
+        );
+        assert!(!err && v_ok["status"] == "completed");
+        assert_eq!(v_ok["verified"], true);
+        assert_eq!(v_ok["steps"][0]["index"], 0);
+        assert_eq!(v_ok["steps"][0]["op"], "wait");
+        assert_eq!(v_ok["steps"][0]["status"], "ok");
+    }
+
+    let (err, v_false, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "verify": true,
+            "highlight": false,
+            "expect": { "window_title_contains": "__NON_EXISTENT_TITLE_VANTAGE_QA__" },
+            "steps": [{ "op": "wait", "ms": 10 }]
+        }),
+    );
+    assert!(!err && v_false["status"] == "completed");
+    assert_eq!(v_false["verified"], false);
+
+    // 1j. Clamp virtual_bounds v0.3: chặn click ra ngoài phạm vi mọi màn hình vật lý
+    let (err, oob_res, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "highlight": false,
+            "steps": [{ "op": "click_point", "x": 99999, "y": 99999 }]
+        }),
+    );
+    assert!(err && oob_res["status"] == "failed");
+    assert_eq!(oob_res["steps"][0]["status"], "failed");
+
+    // 1k. Stable ref không tồn tại phải báo lỗi rõ kèm next_actions
+    let (err, stale_ref_res, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "highlight": false,
+            "steps": [{ "op": "click_node", "ref": "ref_000000000000", "auto_rescan": false }]
+        }),
+    );
+    assert!(err && stale_ref_res["status"] == "failed");
+    assert!(stale_ref_res["next_actions"].as_array().unwrap().len() >= 1);
 
     // Dọn sạch overlay sau dry-run
     let (err, _, _) = mcp.call_tool("overlay_draw", json!({ "shapes": [] }));

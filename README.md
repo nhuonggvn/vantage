@@ -85,7 +85,7 @@
   <img src="assets/vantage-benchmark.svg" alt="vantage real-world benchmark chart" width="880">
 </p>
 
-| Capability | **vantage v0.2** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
+| Capability | **vantage v0.3** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
 | :--- | :---: | :---: | :---: | :---: |
 | **Footprint** | **1 `.exe` (`2.20 MB`), `13.1 MB RAM`** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
 | **Windows Native Readiness** | **Windows-first (Production)** | Windows 10/11 | macOS-first *(Win preview)* | Windows |
@@ -179,8 +179,8 @@ Clipboard I/O  : OK
 | # | Tool | Description |
 | :-: | :--- | :--- |
 | 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
-| 2 | `desktop_find` | Hybrid **UIA + WinRT OCR** locator (diacritic-folded + Levenshtein fuzzy match) returning exact physical coordinates in `~56 tokens` with zero image upload. |
-| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `dry_run`, and `background` mode. Use `click_query` to find + click in a single MCP turn. |
+| 2 | `desktop_find` | Cross-window hybrid **UIA + WinRT OCR** locator (`scope=active \| window \| all_visible`, `DWMWA_CLOAKED` filter, diacritic-folded fuzzy match) returning stable `ref`, `hwnd`, `monitor_index`, and exact physical coordinates in `~56 tokens` with zero image upload. |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `WindowFromPoint` occlusion hit-test, **Act → Verify** (`verify`/`expect`), stable `ref` auto-rescan, ambiguity guard, `dry_run`, `background` mode, and per-step structured reports. |
 | 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
 | 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
 | 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, `pixel_settled`). |
@@ -271,7 +271,7 @@ Every release must pass strict zero-warning compilation (`RUSTFLAGS="-D warnings
 5. **Gate 5 — Memory Leak Stress Guard:** 12 consecutive full-screen captures + overlay renders verifying live process RAM stays tightly bounded.
 
 ```powershell
-# Run full strict test suite (8 unit tests + 5-gate live Adversarial QA)
+# Run full strict test suite (11 unit tests + 5-gate live Adversarial QA)
 $env:RUSTFLAGS = "-D warnings"
 cargo test --all-targets
 
@@ -337,7 +337,8 @@ cargo test --all-targets
 
 - [x] **v0.1** — Pure-Rust MCP server, Per-Monitor V2 Mixed-DPI, BFS 16-level UIA Diff, WinRT OCR, 25-step Batch, OWASP LLM06, Double-Esc Watchdog
 - [x] **v0.2.1** — Single-turn `click_query` (2x faster end-to-end), `LLKHF_INJECTED`/`LLMHF_INJECTED` IME filter (fixes Vietnamese IME false interrupts), Skydive-style Double-Esc default session lock
-- [ ] **v0.3** — Zero-copy DXGI / Windows Graphics Capture (WGC), live WebSocket/WebRTC streaming mode for real-time voice companions, winget package &amp; signed MSI installer
+- [x] **v0.3.0** — Cross-window `desktop_find` &amp; `click_query` (`scope=all_visible|window`, `auto_focus`, ambiguity guard), stable element `ref` with auto-rescan, `WindowFromPoint` occlusion hit-test &amp; `virtual_bounds` clamp, Act → Verify loop with per-step reports, detailed MCP `steps` schema &amp; Tool Annotations
+- [ ] **v0.4** — Floating Win32 Status Pill, expanded background UIA patterns (`Toggle`, `Selection`, `Scroll`, `Text`), lightweight opt-in Browser CDP bridge, zero-copy DXGI / WGC capture &amp; reproducible benchmark suite
 
 ---
 
