@@ -6,6 +6,7 @@ use crate::capture::{CapturedFrame, capture_rect};
 use crate::geometry::{DisplayTopology, Rect};
 use crate::os::window::{self, WindowInfo};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use uia::{UiNode, UiaWorker};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub struct FoundMatch {
     pub center: [i32; 2],
     pub score: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hwnd: Option<isize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hwnd_hex: Option<String>,
@@ -38,6 +41,12 @@ pub struct FoundMatch {
     pub monitor_index: Option<usize>,
     #[serde(skip_serializing)]
     pub interactive: bool,
+}
+
+pub struct FindScopedOutcome {
+    pub matches: Vec<FoundMatch>,
+    pub scanned_windows: usize,
+    pub truncated: bool,
 }
 
 /// Bỏ dấu tiếng Việt và Latin mở rộng, đưa về chữ thường để khớp tốt kể cả khi WinRT OCR dùng gói en-US
@@ -147,6 +156,7 @@ fn collect_uia_matches(
     role_lower: Option<&str>,
     out: &mut Vec<FoundMatch>,
 ) {
+    let pid = win.map(|w| w.pid);
     let hwnd = win.map(|w| w.hwnd);
     let hwnd_hex = win.map(|w| w.hwnd_hex.clone());
     let window_title = win.map(|w| w.title.clone());
@@ -180,6 +190,7 @@ fn collect_uia_matches(
                 bounds: n.bounds,
                 center: [cx, cy],
                 score,
+                pid: pid.or(if n.pid != 0 { Some(n.pid) } else { None }),
                 hwnd: hwnd.or(if n.hwnd != 0 { Some(n.hwnd) } else { None }),
                 hwnd_hex: hwnd_hex.clone().or_else(|| {
                     if n.hwnd != 0 {
@@ -196,7 +207,47 @@ fn collect_uia_matches(
     }
 }
 
-/// Khử trùng lặp giữa các kết quả UIA và OCR trỏ cùng 1 vị trí (ưu tiên UIA có điểm cao hơn)
+/// Kiểm tra 2 vùng có trùng lặp (IoU >= 0.70) hoặc nằm lọt trong nhau (>= 0.80 diện tích nhỏ hơn)
+pub fn rects_overlap_or_contain(a: Rect, b: Rect) -> (bool, bool) {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    if right <= left || bottom <= top {
+        return (false, false);
+    }
+    let inter = (right - left) as f64 * (bottom - top) as f64;
+    let area_a = (a.width.max(1) as f64) * (a.height.max(1) as f64);
+    let area_b = (b.width.max(1) as f64) * (b.height.max(1) as f64);
+    let union = (area_a + area_b - inter).max(1.0);
+    let iou = inter / union;
+    let containment = inter / area_a.min(area_b).max(1.0);
+    (iou >= 0.70, containment >= 0.80)
+}
+
+/// Xác định 2 kết quả tìm kiếm (ví dụ UIA button và chữ OCR bên trong nút đó) có cùng 1 phần tử không
+/// Tránh gộp oan 2 icon nhỏ cạnh nhau trên toolbar khi không chồng lấn và khác văn bản
+pub fn is_same_visual_element(a: &FoundMatch, b: &FoundMatch) -> bool {
+    if a.hwnd != b.hwnd {
+        return false;
+    }
+    let has_overlap = a.bounds.x.max(b.bounds.x) < (a.bounds.x + a.bounds.width).min(b.bounds.x + b.bounds.width)
+        && a.bounds.y.max(b.bounds.y) < (a.bounds.y + a.bounds.height).min(b.bounds.y + b.bounds.height);
+    let text_sim = score_text_match(&a.text, &b.text).max(score_text_match(&b.text, &a.text));
+
+    let close_center = (a.center[0] - b.center[0]).abs() <= 24
+        && (a.center[1] - b.center[1]).abs() <= 20;
+    if close_center && (has_overlap || text_sim >= 75) {
+        return true;
+    }
+    let (high_iou, contained) = rects_overlap_or_contain(a.bounds, b.bounds);
+    if high_iou {
+        return true;
+    }
+    contained && text_sim >= 75
+}
+
+/// Khử trùng lặp giữa các kết quả UIA và OCR trỏ cùng 1 phần tử (ưu tiên UIA có điểm cao hơn)
 pub fn dedupe_and_sort_matches(matches: &mut Vec<FoundMatch>, active_hwnd: Option<isize>) {
     matches.sort_by(|a, b| {
         b.score
@@ -213,11 +264,7 @@ pub fn dedupe_and_sort_matches(matches: &mut Vec<FoundMatch>, active_hwnd: Optio
 
     let mut deduped: Vec<FoundMatch> = Vec::with_capacity(matches.len());
     for m in matches.drain(..) {
-        let duplicate = deduped.iter().any(|k| {
-            k.hwnd == m.hwnd
-                && (k.center[0] - m.center[0]).abs() <= 24
-                && (k.center[1] - m.center[1]).abs() <= 20
-        });
+        let duplicate = deduped.iter().any(|k| is_same_visual_element(k, &m));
         if !duplicate {
             deduped.push(m);
         }
@@ -291,6 +338,7 @@ pub fn find_hybrid(
                             bounds: best_rect,
                             center: [cx, cy],
                             score,
+                            pid: win_info.as_ref().map(|w| w.pid),
                             hwnd,
                             hwnd_hex: win_info.as_ref().map(|w| w.hwnd_hex.clone()),
                             window_title: win_info.as_ref().map(|w| w.title.clone()),
@@ -308,7 +356,7 @@ pub fn find_hybrid(
     Ok((matches, captured_frame))
 }
 
-/// Tìm kiếm xuyên cửa sổ (Active | Window | AllVisible) trả đầy đủ hwnd, window_title, monitor_index và ref ổn định
+/// Tìm kiếm xuyên cửa sổ (Active | Window | AllVisible) có tổng ngân sách thời gian 1500ms (bao cả OCR)
 #[allow(clippy::too_many_arguments)]
 pub fn find_scoped(
     uia_worker: &UiaWorker,
@@ -322,7 +370,38 @@ pub fn find_scoped(
     role_filter: Option<&str>,
     use_ocr: bool,
     max_windows: usize,
-) -> Result<(Vec<FoundMatch>, Option<CapturedFrame>), String> {
+) -> Result<FindScopedOutcome, String> {
+    find_scoped_with_budget(
+        uia_worker,
+        topo,
+        cached_nodes,
+        cached_hwnd,
+        scope,
+        target_window,
+        monitor_index,
+        query,
+        role_filter,
+        use_ocr,
+        max_windows,
+        1500,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_scoped_with_budget(
+    uia_worker: &UiaWorker,
+    topo: &DisplayTopology,
+    cached_nodes: &[UiNode],
+    cached_hwnd: Option<isize>,
+    scope: FindScope,
+    target_window: Option<&str>,
+    monitor_index: Option<usize>,
+    query: &str,
+    role_filter: Option<&str>,
+    use_ocr: bool,
+    max_windows: usize,
+    budget_ms: u64,
+) -> Result<FindScopedOutcome, String> {
     let q_trimmed = query.trim();
     let role_lower = role_filter.map(|r| r.trim().to_lowercase());
     let active_win = window::get_active_window();
@@ -340,7 +419,7 @@ pub fn find_scoped(
             } else {
                 &[]
             };
-            let (mut matches, frame) = find_hybrid(
+            let (mut matches, _) = find_hybrid(
                 uia_worker,
                 nodes_slice,
                 active_hwnd,
@@ -356,7 +435,11 @@ pub fn find_scoped(
                         .map(|mon| mon.index);
                 }
             }
-            Ok((matches, frame))
+            Ok(FindScopedOutcome {
+                matches,
+                scanned_windows: usize::from(active_hwnd.is_some()),
+                truncated: false,
+            })
         }
         FindScope::Window => {
             let target = target_window
@@ -374,7 +457,7 @@ pub fn find_scoped(
                 .virtual_bounds
                 .clamp_subrect(win.bounds)
                 .unwrap_or(capture_bounds);
-            let (mut matches, frame) = find_hybrid(
+            let (mut matches, _) = find_hybrid(
                 uia_worker,
                 nodes_slice,
                 Some(win.hwnd),
@@ -392,12 +475,20 @@ pub fn find_scoped(
                     matches.push(FoundMatch {
                         source: "window".to_string(),
                         node_id: None,
-                        element_ref: Some(uia::compute_stable_ref(win.hwnd, "Window", &win.title, &win.process_name, 0)),
+                        element_ref: Some(uia::compute_stable_ref(
+                            win.pid,
+                            win.hwnd,
+                            "Window",
+                            &win.title,
+                            &win.process_name,
+                            0,
+                        )),
                         role: "Window".to_string(),
                         text: win.title.clone(),
                         bounds: win.bounds,
                         center: [cx, cy],
                         score: title_score.min(94),
+                        pid: Some(win.pid),
                         hwnd: Some(win.hwnd),
                         hwnd_hex: Some(win.hwnd_hex.clone()),
                         window_title: Some(win.title.clone()),
@@ -414,12 +505,23 @@ pub fn find_scoped(
                 }
             }
             dedupe_and_sort_matches(&mut matches, active_hwnd);
-            Ok((matches, frame))
+            Ok(FindScopedOutcome {
+                matches,
+                scanned_windows: 1,
+                truncated: false,
+            })
         }
         FindScope::AllVisible => {
+            let deadline = Instant::now() + Duration::from_millis(budget_ms.clamp(50, 5000));
+            let self_pid = std::process::id();
             let mut wins: Vec<WindowInfo> = window::list_windows(None)
                 .into_iter()
-                .filter(|w| !w.is_minimized && w.bounds.width >= 30 && w.bounds.height >= 30)
+                .filter(|w| {
+                    !w.is_minimized
+                        && w.pid != self_pid
+                        && w.bounds.width >= 30
+                        && w.bounds.height >= 30
+                })
                 .collect();
 
             // Ưu tiên cửa sổ có tiêu đề/process khớp truy vấn và cửa sổ foreground lên trước
@@ -432,11 +534,21 @@ pub fn find_scoped(
             });
 
             let limit = max_windows.clamp(1, 15);
+            let total_candidates = wins.len();
             let mut matches: Vec<FoundMatch> = Vec::new();
+            let mut scanned_windows = 0usize;
+            let mut truncated = total_candidates > limit;
             let total_node_budget: usize = 420;
             let per_win_nodes = (total_node_budget / limit.max(1)).clamp(40, 150);
 
             for win in wins.into_iter().take(limit) {
+                let now = Instant::now();
+                if now >= deadline {
+                    truncated = true;
+                    break;
+                }
+                scanned_windows += 1;
+
                 // 1. Khớp theo tiêu đề / tên tiến trình cửa sổ
                 if role_lower.is_none() || role_lower.as_deref() == Some("window") {
                     let s_title = score_text_match(&win.title, q_trimmed);
@@ -448,6 +560,7 @@ pub fn find_scoped(
                             source: "window".to_string(),
                             node_id: None,
                             element_ref: Some(uia::compute_stable_ref(
+                                win.pid,
                                 win.hwnd,
                                 "Window",
                                 &win.title,
@@ -459,6 +572,7 @@ pub fn find_scoped(
                             bounds: win.bounds,
                             center: [cx, cy],
                             score: w_score.min(94),
+                            pid: Some(win.pid),
                             hwnd: Some(win.hwnd),
                             hwnd_hex: Some(win.hwnd_hex.clone()),
                             window_title: Some(win.title.clone()),
@@ -468,13 +582,18 @@ pub fn find_scoped(
                     }
                 }
 
-                // 2. Quét UIA từng cửa sổ visible với ngân sách thời gian chặt
+                // 2. Quét UIA từng cửa sổ visible bám chặt thời gian còn lại
+                let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                if remaining_ms < 40 {
+                    truncated = true;
+                    break;
+                }
                 let owned;
                 let slice: &[UiNode] = if cached_hwnd == Some(win.hwnd) && !cached_nodes.is_empty() {
                     cached_nodes
                 } else {
                     owned = uia_worker
-                        .snapshot(win.hwnd, per_win_nodes, 12, 280)
+                        .snapshot(win.hwnd, per_win_nodes, 12, remaining_ms.min(260))
                         .map(|(n, _)| n)
                         .unwrap_or_default();
                     &owned
@@ -488,13 +607,20 @@ pub fn find_scoped(
                     role_lower.as_deref(),
                     &mut matches,
                 );
+
+                // Dừng sớm khi đã gặp exact UIA match (score >= 95) để giữ tốc độ tối ưu
+                if matches.iter().any(|m| m.source == "uia" && m.score >= 95) {
+                    break;
+                }
             }
 
-            // 3. Nếu chưa có khớp tốt và bật OCR, chạy WinRT OCR trên màn hình chỉ định
-            let mut captured_frame = None;
+            // 3. Nếu chưa có khớp mạnh và bật OCR, chỉ chạy OCR khi còn đủ ngân sách deadline (>= 220ms)
             let has_strong = matches.iter().any(|m| m.score >= 92);
             if use_ocr && !q_trimmed.is_empty() && !has_strong {
-                if let Ok(frame) = capture_rect(capture_bounds) {
+                let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                if remaining_ms < 220 {
+                    truncated = true;
+                } else if let Ok(frame) = capture_rect(capture_bounds) {
                     if let Ok(lines) = ocr::recognize_frame(&frame) {
                         let single_word = !q_trimmed.contains(' ');
                         for line in lines {
@@ -521,6 +647,7 @@ pub fn find_scoped(
                                     bounds: best_rect,
                                     center: [cx, cy],
                                     score,
+                                    pid: win_at.as_ref().map(|w| w.pid),
                                     hwnd: win_at.as_ref().map(|w| w.hwnd),
                                     hwnd_hex: win_at.as_ref().map(|w| w.hwnd_hex.clone()),
                                     window_title: win_at.as_ref().map(|w| w.title.clone()),
@@ -530,12 +657,15 @@ pub fn find_scoped(
                             }
                         }
                     }
-                    captured_frame = Some(frame);
                 }
             }
 
             dedupe_and_sort_matches(&mut matches, active_hwnd);
-            Ok((matches, captured_frame))
+            Ok(FindScopedOutcome {
+                matches,
+                scanned_windows,
+                truncated,
+            })
         }
     }
 }

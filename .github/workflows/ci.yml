@@ -17,14 +17,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-      - name: Run unit tests
-        run: cargo test --bin vantage-mcp
+      - name: Run unit tests (release)
+        run: cargo test --release --bin vantage-mcp
+      - name: Compile 5-gate adversarial QA suite (live GUI tests require interactive desktop)
+        run: cargo test --release --test adversarial_qa --no-run
       - name: Build release binary
         run: cargo build --release
       - name: Verify binary size and CLI
         shell: pwsh
         run: |
           $exe = ".\target\release\vantage-mcp.exe"
-          $mb = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
-          Write-Host "Built vantage-mcp.exe ($mb MB)"
+          $bytes = (Get-Item $exe).Length
+          $mb = [Math]::Round($bytes / 1MB, 3)
+          Write-Host "Built vantage-mcp.exe ($mb MB / $bytes bytes)"
+          if ($bytes -gt 2726297) {
+            Write-Error "Binary exceeded hard ceiling 2.60 MB ($mb MB)"
+            exit 1
+          } elseif ($bytes -gt 2621440) {
+            Write-Warning "Binary exceeded soft target 2.50 MB ($mb MB)"
+          }
           & $exe --version

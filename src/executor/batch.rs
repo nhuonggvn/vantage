@@ -9,7 +9,9 @@ use crate::geometry::{DisplayTopology, Rect};
 use crate::os::{clipboard, window};
 use crate::overlay::{OverlayHandle, OverlayShape};
 use crate::perception::uia::{UiNode, UiaWorker};
-use crate::perception::{FindScope, FoundMatch, find_scoped, score_text_match};
+use crate::perception::{
+    FindScope, FoundMatch, find_scoped, is_same_visual_element, score_text_match,
+};
 use crate::safety::guard::{RiskLevel, assess_ui_target, is_confirmed};
 use crate::safety::watchdog;
 use serde::{Deserialize, Serialize};
@@ -124,7 +126,7 @@ pub enum BatchStep {
         scope: FindScope,
         #[serde(default)]
         target_window: Option<String>,
-        #[serde(default = "default_true")]
+        #[serde(default)]
         auto_focus: bool,
         #[serde(default = "default_true")]
         use_ocr: bool,
@@ -263,6 +265,8 @@ pub struct BatchOptions<'a> {
     pub background: bool,
     pub abort_on_mouse_move: bool,
     pub verify: bool,
+    pub require_verify: bool,
+    pub trace: bool,
     pub expect: Option<VerifyExpect>,
     pub confirm_token: Option<&'a str>,
 }
@@ -275,7 +279,9 @@ pub struct BatchReport {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occluded_by: Option<OccludedBy>,
@@ -285,8 +291,10 @@ pub struct BatchReport {
     pub candidates: Option<Vec<FoundMatch>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_actions: Option<Vec<String>>,
-    pub steps: Vec<StepReport>,
-    pub logs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<StepReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Vec<String>>,
 }
 
 fn resolve_xy(
@@ -343,7 +351,8 @@ fn validate_click_target(
     if check_occlusion {
         if let Some(exp_hwnd) = expected_hwnd {
             if let Some(hit_win) = window::window_at_point(px, py) {
-                if hit_win.hwnd != exp_hwnd && !hit_win.title.starts_with("Vantage.Overlay") {
+                // Chỉ cho phép chính cửa sổ đích hoặc popup/menu không phải modal của cửa sổ đó
+                if !window::is_allowed_overlay_or_popup(hit_win.hwnd, exp_hwnd) {
                     let occ = OccludedBy {
                         hwnd: hit_win.hwnd,
                         hwnd_hex: hit_win.hwnd_hex.clone(),
@@ -365,7 +374,7 @@ fn validate_click_target(
     Ok(())
 }
 
-/// Kiểm tra độ mơ hồ của kết quả click_query để tránh bấm bừa khi điểm thấp hoặc nhiều nút giống nhau
+/// Kiểm tra độ mơ hồ của kết quả click_query (margin < 5 điểm và không trùng vùng IoU/containment)
 pub fn evaluate_ambiguity(
     matches: &[FoundMatch],
     min_score: u32,
@@ -380,9 +389,10 @@ pub fn evaluate_ambiguity(
     }
     if !allow_ambiguous && matches.len() >= 2 {
         let second = &matches[1];
-        let diff_pos = (top.center[0] - second.center[0]).abs() > 24
-            || (top.center[1] - second.center[1]).abs() > 20;
-        if diff_pos && top.score < 98 && top.score.saturating_sub(second.score) <= 3 {
+        if !is_same_visual_element(top, second)
+            && top.score < 98
+            && top.score.saturating_sub(second.score) < 5
+        {
             return Some(format!(
                 "Có nhiều phần tử khớp gần bằng nhau: '{}' ({}) vs '{}' ({})",
                 top.text, top.score, second.text, second.score
@@ -563,7 +573,7 @@ fn evaluate_post_verify(
                 true,
                 1,
             )
-            .map(|(m, _)| !m.is_empty())
+            .map(|o| !o.matches.is_empty())
             .unwrap_or(false);
             if !found {
                 return false;
@@ -653,8 +663,8 @@ fn preview_dry_run(
                             ambiguous: None,
                             candidates: None,
                             next_actions: Some(vec!["Xác nhận người dùng rồi truyền confirm_token='ALLOW_RISKY'".to_string()]),
-                            steps: step_reports,
-                            logs,
+                            steps: Some(step_reports),
+                            logs: Some(logs),
                         };
                     }
                 }
@@ -672,8 +682,8 @@ fn preview_dry_run(
                         ambiguous: None,
                         candidates: None,
                         next_actions: None,
-                        steps: step_reports,
-                        logs,
+                        steps: Some(step_reports),
+                        logs: Some(logs),
                     };
                 }
                 shapes.push(OverlayShape::Circle {
@@ -733,8 +743,8 @@ fn preview_dry_run(
                                 "desktop_observe(uia_mode='full')".to_string(),
                                 "desktop_find(query=..., scope='all_visible')".to_string(),
                             ]),
-                            steps: step_reports,
-                            logs,
+                            steps: Some(step_reports),
+                            logs: Some(logs),
                         };
                     }
                 };
@@ -752,8 +762,8 @@ fn preview_dry_run(
                         ambiguous: None,
                         candidates: None,
                         next_actions: None,
-                        steps: step_reports,
-                        logs,
+                        steps: Some(step_reports),
+                        logs: Some(logs),
                     };
                 }
                 shapes.push(OverlayShape::Box {
@@ -798,8 +808,8 @@ fn preview_dry_run(
                         ambiguous: None,
                         candidates: None,
                         next_actions: None,
-                        steps: step_reports,
-                        logs,
+                        steps: Some(step_reports),
+                        logs: Some(logs),
                     };
                 }
                 match find_scoped(
@@ -815,7 +825,8 @@ fn preview_dry_run(
                     *use_ocr,
                     8,
                 ) {
-                    Ok((matches, _)) if !matches.is_empty() => {
+                    Ok(out) if !out.matches.is_empty() => {
+                        let matches = out.matches;
                         if let Some(reason) = evaluate_ambiguity(&matches, *min_score, *allow_ambiguous) {
                             return BatchReport {
                                 status: "ambiguous".to_string(),
@@ -829,8 +840,8 @@ fn preview_dry_run(
                                 ambiguous: Some(true),
                                 candidates: Some(matches.into_iter().take(3).collect()),
                                 next_actions: Some(vec!["Chọn đúng ref hoặc role từ candidates rồi gọi lại".to_string()]),
-                                steps: step_reports,
-                                logs,
+                                steps: Some(step_reports),
+                                logs: Some(logs),
                             };
                         }
                         let top = &matches[0];
@@ -866,8 +877,8 @@ fn preview_dry_run(
                             ambiguous: None,
                             candidates: None,
                             next_actions: Some(vec!["Thử scope='all_visible' hoặc desktop_observe(image_mode='roi')".to_string()]),
-                            steps: step_reports,
-                            logs,
+                            steps: Some(step_reports),
+                            logs: Some(logs),
                         };
                     }
                     Err(e) => {
@@ -883,8 +894,8 @@ fn preview_dry_run(
                             ambiguous: None,
                             candidates: None,
                             next_actions: None,
-                            steps: step_reports,
-                            logs,
+                            steps: Some(step_reports),
+                            logs: Some(logs),
                         };
                     }
                 }
@@ -920,8 +931,8 @@ fn preview_dry_run(
                             ambiguous: None,
                             candidates: None,
                             next_actions: Some(vec!["desktop_observe(uia_mode='full')".to_string()]),
-                            steps: step_reports,
-                            logs,
+                            steps: Some(step_reports),
+                            logs: Some(logs),
                         };
                     }
                 };
@@ -1126,8 +1137,8 @@ fn preview_dry_run(
         ambiguous: None,
         candidates: None,
         next_actions: None,
-        steps: step_reports,
-        logs,
+        steps: if opts.trace { Some(step_reports) } else { None },
+        logs: Some(logs),
     }
 }
 
@@ -1135,6 +1146,7 @@ enum StepErr {
     Failed(String, Option<Vec<String>>),
     Occluded(String, OccludedBy),
     Ambiguous(String, Vec<FoundMatch>),
+    ForegroundDenied(String),
 }
 
 /// Thực thi chuỗi tối đa 25 bước liên tiếp với tốc độ cao, hit-test, act->verify và đầy đủ hàng rào bảo vệ
@@ -1161,8 +1173,8 @@ pub fn execute_batch(
             ambiguous: None,
             candidates: None,
             next_actions: None,
-            steps: Vec::new(),
-            logs: Vec::new(),
+            steps: None,
+            logs: None,
         };
     }
 
@@ -1187,8 +1199,8 @@ pub fn execute_batch(
                     ambiguous: None,
                     candidates: None,
                     next_actions: Some(vec!["desktop_observe(uia_mode='full')".to_string()]),
-                    steps: Vec::new(),
-                    logs: Vec::new(),
+                    steps: None,
+                    logs: None,
                 };
             }
         }
@@ -1215,8 +1227,8 @@ pub fn execute_batch(
             ambiguous: None,
             candidates: None,
             next_actions: Some(vec!["safety_control(action='reset')".to_string()]),
-            steps: Vec::new(),
-            logs: Vec::new(),
+            steps: None,
+            logs: None,
         };
     }
 
@@ -1225,6 +1237,8 @@ pub fn execute_batch(
     let mut step_reports = Vec::with_capacity(steps.len());
     let mut completed = 0usize;
     let mut current_expected_hwnd = cached_hwnd;
+    // require_verify=true tự động bật hậu kiểm để không bao giờ pass im lặng
+    let effective_verify = opts.verify || opts.require_verify;
     let batch_pre = if opts.expect.is_some() {
         let need_uia = opts.expect.as_ref().and_then(|e| e.uia_changed) == Some(true);
         Some(capture_pre_verify(topo, uia, None, need_uia))
@@ -1251,8 +1265,8 @@ pub fn execute_batch(
                 ambiguous: None,
                 candidates: None,
                 next_actions: Some(vec!["safety_control(action='reset')".to_string()]),
-                steps: step_reports,
-                logs,
+                steps: Some(step_reports),
+                logs: Some(logs),
             };
         }
 
@@ -1287,8 +1301,8 @@ pub fn execute_batch(
                                 next_actions: Some(vec![
                                     "Thêm op='focus_window' hoặc gọi desktop_observe lại".to_string(),
                                 ]),
-                                steps: step_reports,
-                                logs,
+                                steps: Some(step_reports),
+                                logs: Some(logs),
                             };
                         }
                     }
@@ -1327,7 +1341,7 @@ pub fn execute_batch(
                         Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
                         Err((msg, None)) => Err(StepErr::Failed(msg, None)),
                         Ok(()) => {
-                            let pre = if opts.verify {
+                            let pre = if effective_verify {
                                 Some(capture_pre_verify(topo, uia, Some((px, py)), false))
                             } else {
                                 None
@@ -1398,7 +1412,7 @@ pub fn execute_batch(
                             if opts.highlight {
                                 overlay.flash_box(canvas, node.bounds);
                             }
-                            let pre = if opts.verify {
+                            let pre = if effective_verify {
                                 Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
                             } else {
                                 None
@@ -1490,8 +1504,8 @@ pub fn execute_batch(
                             *use_ocr,
                             8,
                         ) {
-                            Ok((m, _)) => {
-                                final_matches = m;
+                            Ok(out) => {
+                                final_matches = out.matches;
                                 find_err = None;
                                 if !final_matches.is_empty()
                                     && final_matches[0].score >= *min_score
@@ -1536,13 +1550,61 @@ pub fn execute_batch(
                                 None,
                             ))
                         } else {
-                            // Nếu phần tử nằm ở cửa sổ nền và bật auto_focus, đưa cửa sổ đó lên trước khi bấm
+                            let mut chosen = top.clone();
+                            let mut focus_denied_err: Option<String> = None;
+                            let mut reground_failed_err: Option<String> = None;
+
+                            // Nếu phần tử ở cửa sổ nền và bật auto_focus, bắt buộc focus + re-ground đúng hwnd/pid trước khi bấm
                             if *auto_focus && !opts.background {
-                                if let Some(mh) = top.hwnd {
+                                if let Some(mh) = chosen.hwnd {
                                     let active_h = window::get_active_window().map(|w| w.hwnd);
                                     if active_h != Some(mh) {
-                                        if let Ok(focused) = window::focus_window(mh) {
-                                            current_expected_hwnd = Some(focused.hwnd);
+                                        match window::focus_window(mh) {
+                                            Ok(focused) if focused.is_foreground => {
+                                                current_expected_hwnd = Some(focused.hwnd);
+                                                thread::sleep(Duration::from_millis(50));
+                                                let mut regrounded = false;
+                                                if let Ok(re_out) = find_scoped(
+                                                    uia,
+                                                    topo,
+                                                    &[],
+                                                    None,
+                                                    FindScope::Window,
+                                                    Some(&focused.hwnd_hex),
+                                                    *monitor_index,
+                                                    query,
+                                                    role.as_deref(),
+                                                    *use_ocr,
+                                                    1,
+                                                ) {
+                                                    if let Some(fresh) = re_out
+                                                        .matches
+                                                        .into_iter()
+                                                        .find(|m| {
+                                                            m.hwnd == Some(focused.hwnd)
+                                                                && m.pid == Some(focused.pid)
+                                                        })
+                                                    {
+                                                        chosen = fresh;
+                                                        regrounded = true;
+                                                    }
+                                                }
+                                                if !regrounded {
+                                                    reground_failed_err = Some(format!(
+                                                        "Đã focus '{}' ({}) nhưng re-ground không còn tìm thấy '{}' khớp hwnd/pid (hủy click để tránh trượt tọa độ)",
+                                                        focused.title, focused.hwnd_hex, query
+                                                    ));
+                                                }
+                                            }
+                                            Ok(focused) => {
+                                                focus_denied_err = Some(format!(
+                                                    "Windows từ chối SetForegroundWindow cho '{}' ({}) sau 450ms",
+                                                    focused.title, focused.hwnd_hex
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                focus_denied_err = Some(e);
+                                            }
                                         }
                                     } else {
                                         current_expected_hwnd = Some(mh);
@@ -1550,52 +1612,64 @@ pub fn execute_batch(
                                 }
                             }
 
-                            let (cx, cy) = compute_anchor_point(top.bounds, *anchor);
-                            if opts.highlight {
-                                overlay.flash_box(canvas, top.bounds);
-                            }
-                            let pre = if opts.verify {
-                                Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
+                            if let Some(f_err) = focus_denied_err {
+                                Err(StepErr::ForegroundDenied(f_err))
+                            } else if let Some(rg_err) = reground_failed_err {
+                                Err(StepErr::Failed(
+                                    rg_err,
+                                    Some(vec![
+                                        "desktop_find(query=..., scope='window')".to_string(),
+                                        "desktop_observe(uia_mode='full')".to_string(),
+                                    ]),
+                                ))
                             } else {
-                                None
-                            };
-
-                            if opts.background {
-                                match uia.try_invoke_at_point(cx, cy) {
-                                    Ok(true) => {
-                                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
-                                        Ok((
-                                            format!(
-                                                "bg_click_query('{}' -> {} '{}' @ {},{})",
-                                                query, top.source, top.text, cx, cy
-                                            ),
-                                            v,
-                                        ))
-                                    }
-                                    _ => Err(StepErr::Failed(
-                                        format!(
-                                            "Chế độ background: '{}' không hỗ trợ UIA InvokePattern",
-                                            top.text
-                                        ),
-                                        None,
-                                    )),
+                                let (cx, cy) = compute_anchor_point(chosen.bounds, *anchor);
+                                if opts.highlight {
+                                    overlay.flash_box(canvas, chosen.bounds);
                                 }
-                            } else {
-                                match validate_click_target(topo, cx, cy, top.hwnd, true) {
-                                    Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
-                                    Err((msg, None)) => Err(StepErr::Failed(msg, None)),
-                                    Ok(()) => click_physical(topo, cx, cy, *button, *count)
-                                        .map(|_| {
+                                let pre = if effective_verify {
+                                    Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
+                                } else {
+                                    None
+                                };
+
+                                if opts.background {
+                                    match uia.try_invoke_at_point(cx, cy) {
+                                        Ok(true) => {
                                             let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
-                                            (
+                                            Ok((
                                                 format!(
-                                                    "click_query('{}' -> {} '{}' @ {},{})",
-                                                    query, top.source, top.text, cx, cy
+                                                    "bg_click_query('{}' -> {} '{}' @ {},{})",
+                                                    query, chosen.source, chosen.text, cx, cy
                                                 ),
                                                 v,
-                                            )
-                                        })
-                                        .map_err(|e| StepErr::Failed(e, None)),
+                                            ))
+                                        }
+                                        _ => Err(StepErr::Failed(
+                                            format!(
+                                                "Chế độ background: '{}' không hỗ trợ UIA InvokePattern",
+                                                chosen.text
+                                            ),
+                                            None,
+                                        )),
+                                    }
+                                } else {
+                                    match validate_click_target(topo, cx, cy, chosen.hwnd, true) {
+                                        Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
+                                        Err((msg, None)) => Err(StepErr::Failed(msg, None)),
+                                        Ok(()) => click_physical(topo, cx, cy, *button, *count)
+                                            .map(|_| {
+                                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                                (
+                                                    format!(
+                                                        "click_query('{}' -> {} '{}' @ {},{})",
+                                                        query, chosen.source, chosen.text, cx, cy
+                                                    ),
+                                                    v,
+                                                )
+                                            })
+                                            .map_err(|e| StepErr::Failed(e, None)),
+                                    }
                                 }
                             }
                         }
@@ -1624,7 +1698,7 @@ pub fn execute_batch(
                         if opts.highlight {
                             overlay.flash_box(canvas, node.bounds);
                         }
-                        let pre = if opts.verify {
+                        let pre = if effective_verify {
                             Some(capture_pre_verify(topo, uia, Some((cx, cy)), false))
                         } else {
                             None
@@ -1717,7 +1791,7 @@ pub fn execute_batch(
                             },
                         );
                     }
-                    let pre = if opts.verify {
+                    let pre = if effective_verify {
                         Some(capture_pre_verify(topo, uia, Some((ex, ey)), false))
                     } else {
                         None
@@ -1741,7 +1815,7 @@ pub fn execute_batch(
                 match validate_click_target(topo, px, py, None, false) {
                     Err((msg, _)) => Err(StepErr::Failed(msg, None)),
                     Ok(()) => {
-                        let pre = if opts.verify {
+                        let pre = if effective_verify {
                             Some(capture_pre_verify(topo, uia, Some((px, py)), false))
                         } else {
                             None
@@ -1756,7 +1830,7 @@ pub fn execute_batch(
                 }
             }
             BatchStep::TypeText { text } => {
-                let pre = if opts.verify {
+                let pre = if effective_verify {
                     Some(capture_pre_verify(topo, uia, None, false))
                 } else {
                     None
@@ -1769,7 +1843,7 @@ pub fn execute_batch(
                     .map_err(|e| StepErr::Failed(e, None))
             }
             BatchStep::PressKey { chord } => {
-                let pre = if opts.verify {
+                let pre = if effective_verify {
                     Some(capture_pre_verify(topo, uia, None, false))
                 } else {
                     None
@@ -1789,15 +1863,17 @@ pub fn execute_batch(
                 })
                 .map_err(|e| StepErr::Failed(e, None)),
             BatchStep::FocusWindow { target } => match window::resolve_hwnd(target) {
-                Some(win) => window::focus_window(win.hwnd)
-                    .map(|w| {
+                Some(win) => match window::focus_window(win.hwnd) {
+                    Ok(w) if w.is_foreground => {
                         current_expected_hwnd = Some(w.hwnd);
-                        (
-                            format!("focus_window('{}' fg={})", w.title, w.is_foreground),
-                            Some(w.is_foreground),
-                        )
-                    })
-                    .map_err(|e| StepErr::Failed(e, None)),
+                        Ok((format!("focus_window('{}' fg=true)", w.title), Some(true)))
+                    }
+                    Ok(w) => Err(StepErr::ForegroundDenied(format!(
+                        "Windows từ chối đưa '{}' ({}) lên foreground sau 450ms (có thể bị cửa sổ Admin/UAC chặn)",
+                        w.title, w.hwnd_hex
+                    ))),
+                    Err(e) => Err(StepErr::Failed(e, None)),
+                },
                 None => Err(StepErr::Failed(
                     format!("Không tìm thấy cửa sổ khớp '{}'", target),
                     Some(vec!["window_manage(action='list')".to_string()]),
@@ -1875,8 +1951,37 @@ pub fn execute_batch(
                     next_actions: Some(vec![
                         "Gọi window_manage(action='focus', target=...) rồi thử lại".to_string(),
                     ]),
-                    steps: step_reports,
-                    logs,
+                    steps: Some(step_reports),
+                    logs: Some(logs),
+                };
+            }
+            Err(StepErr::ForegroundDenied(err)) => {
+                watchdog::end_batch_guard();
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "foreground_denied".to_string(),
+                    verified: Some(false),
+                    elapsed_ms: step_ms,
+                    detail: err.clone(),
+                    occluded_by: None,
+                });
+                return BatchReport {
+                    status: "foreground_denied".to_string(),
+                    completed_steps: completed,
+                    total_steps: steps.len(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    verified: Some(false),
+                    error: Some(format!("Từ chối foreground tại bước {}: {}", idx + 1, err)),
+                    interrupted_reason: None,
+                    occluded_by: None,
+                    ambiguous: None,
+                    candidates: None,
+                    next_actions: Some(vec![
+                        "Đóng hộp thoại Admin/UAC đang đè hoặc chạy vantage cùng quyền rồi thử lại".to_string(),
+                    ]),
+                    steps: Some(step_reports),
+                    logs: Some(logs),
                 };
             }
             Err(StepErr::Ambiguous(err, candidates)) => {
@@ -1904,8 +2009,8 @@ pub fn execute_batch(
                     next_actions: Some(vec![
                         "Chọn đúng ref/role trong candidates hoặc đặt allow_ambiguous=true".to_string(),
                     ]),
-                    steps: step_reports,
-                    logs,
+                    steps: Some(step_reports),
+                    logs: Some(logs),
                 };
             }
             Err(StepErr::Failed(err, hints)) => {
@@ -1931,8 +2036,8 @@ pub fn execute_batch(
                     ambiguous: None,
                     candidates: None,
                     next_actions: hints,
-                    steps: step_reports,
-                    logs,
+                    steps: Some(step_reports),
+                    logs: Some(logs),
                 };
             }
         }
@@ -1940,19 +2045,37 @@ pub fn execute_batch(
 
     watchdog::end_batch_guard();
 
-    // Đánh giá tổng thể Act -> Verify nếu caller truyền expect hoặc verify=true
+    // Đánh giá tổng thể Act -> Verify; require_verify=true bắt buộc có bằng chứng verified=true
     let batch_verified = if let (Some(pre), Some(exp)) = (batch_pre.as_ref(), opts.expect.as_ref()) {
         Some(evaluate_post_verify(uia, topo, pre, Some(exp)))
-    } else if opts.verify {
+    } else if effective_verify {
         let step_vs: Vec<bool> = step_reports.iter().filter_map(|s| s.verified).collect();
         if step_vs.is_empty() {
-            None
+            if opts.require_verify { Some(false) } else { None }
         } else {
             Some(step_vs.iter().any(|&v| v))
         }
     } else {
         None
     };
+
+    if opts.require_verify && batch_verified != Some(true) {
+        return BatchReport {
+            status: "verify_failed".to_string(),
+            completed_steps: completed,
+            total_steps: steps.len(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            verified: Some(false),
+            error: Some("Hậu kiểm Act->Verify không có bằng chứng thay đổi UI hoặc không thỏa expect (require_verify=true)".to_string()),
+            interrupted_reason: None,
+            occluded_by: None,
+            ambiguous: None,
+            candidates: None,
+            next_actions: Some(vec!["Truyền expect={...} hoặc gọi desktop_observe(image_mode='roi') để kiểm tra".to_string()]),
+            steps: Some(step_reports),
+            logs: Some(logs),
+        };
+    }
 
     BatchReport {
         status: "completed".to_string(),
@@ -1966,36 +2089,34 @@ pub fn execute_batch(
         ambiguous: None,
         candidates: None,
         next_actions: None,
-        steps: step_reports,
-        logs,
+        steps: if opts.trace { Some(step_reports) } else { None },
+        logs: if opts.trace { Some(logs) } else { None },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perception::dedupe_and_sort_matches;
     use crate::perception::uia::compute_stable_ref;
 
-    fn sample_match(text: &str, cx: i32, cy: i32, score: u32) -> FoundMatch {
+    fn sample_match(source: &str, text: &str, bounds: Rect, score: u32) -> FoundMatch {
+        let (cx, cy) = bounds.center();
         FoundMatch {
-            source: "uia".to_string(),
-            node_id: Some(1),
+            source: source.to_string(),
+            node_id: if source == "uia" { Some(1) } else { None },
             element_ref: Some("ref_000000000001".to_string()),
-            role: "Button".to_string(),
+            role: if source == "uia" { "Button" } else { "OcrText" }.to_string(),
             text: text.to_string(),
-            bounds: Rect {
-                x: cx - 30,
-                y: cy - 15,
-                width: 60,
-                height: 30,
-            },
+            bounds,
             center: [cx, cy],
             score,
+            pid: Some(1234),
             hwnd: Some(100),
             hwnd_hex: Some("0x64".to_string()),
             window_title: Some("Demo".to_string()),
             monitor_index: Some(0),
-            interactive: true,
+            interactive: source == "uia",
         }
     }
 
@@ -2009,32 +2130,51 @@ mod tests {
         assert_eq!(compute_anchor_point(r, ClickAnchor::Bottom), (150, 232));
 
         // Điểm thấp dưới ngưỡng min_score=70 phải báo mơ hồ
-        let low = vec![sample_match("Save", 100, 100, 62)];
+        let low = vec![sample_match("uia", "Save", Rect { x: 70, y: 85, width: 60, height: 30 }, 62)];
         assert!(evaluate_ambiguity(&low, 70, false).is_some());
 
-        // Hai nút khác vị trí trùng điểm 88 vs 86 phải báo mơ hồ khi allow_ambiguous=false
+        // Hai nút khác vị trí chênh < 5 điểm (88 vs 84) phải báo mơ hồ khi allow_ambiguous=false
         let tie = vec![
-            sample_match("Open", 100, 100, 88),
-            sample_match("Open Folder", 350, 100, 86),
+            sample_match("uia", "Open", Rect { x: 70, y: 85, width: 60, height: 30 }, 88),
+            sample_match("uia", "Open Folder", Rect { x: 320, y: 85, width: 90, height: 30 }, 84),
         ];
         assert!(evaluate_ambiguity(&tie, 70, false).is_some());
         assert!(evaluate_ambiguity(&tie, 70, true).is_none());
 
-        // Một kết quả điểm 95 vượt trội (cách biệt > 3) phải đi qua bình thường
+        // OCR word nằm gọn bên trong nút UIA rộng phải được gộp là cùng 1 phần tử (không báo ambiguous oan)
+        let mut mixed = vec![
+            sample_match("uia", "Save Changes", Rect { x: 100, y: 100, width: 260, height: 40 }, 92),
+            sample_match("ocr", "Save Changes", Rect { x: 115, y: 110, width: 95, height: 20 }, 91),
+        ];
+        dedupe_and_sort_matches(&mut mixed, Some(100));
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].source, "uia");
+        assert!(evaluate_ambiguity(&mixed, 70, false).is_none());
+
+        // Hai nút nhỏ nằm sát nhau trên toolbar (không overlap, khác văn bản) KHÔNG được gộp nhầm
+        let mut adjacent_icons = vec![
+            sample_match("uia", "Bold", Rect { x: 100, y: 100, width: 20, height: 20 }, 90),
+            sample_match("uia", "Italic", Rect { x: 122, y: 100, width: 20, height: 20 }, 90),
+        ];
+        dedupe_and_sort_matches(&mut adjacent_icons, Some(100));
+        assert_eq!(adjacent_icons.len(), 2);
+
+        // Một kết quả điểm 95 vượt trội (cách biệt >= 5) phải đi qua bình thường
         let clear = vec![
-            sample_match("Submit", 100, 100, 95),
-            sample_match("Submit Form", 350, 100, 84),
+            sample_match("uia", "Submit", Rect { x: 70, y: 85, width: 60, height: 30 }, 95),
+            sample_match("uia", "Submit Form", Rect { x: 320, y: 85, width: 90, height: 30 }, 84),
         ];
         assert!(evaluate_ambiguity(&clear, 70, false).is_none());
     }
 
     #[test]
     fn stable_ref_resolves_after_node_id_renumber_and_move() {
-        let ref_save = compute_stable_ref(42, "Button", "Save", "btn_save", 0);
+        let ref_save = compute_stable_ref(777, 42, "Button", "Save", "btn_save", 0);
         let moved_nodes = vec![
             UiNode {
                 id: 1,
-                stable_ref: compute_stable_ref(42, "Button", "Cancel", "btn_cancel", 0),
+                stable_ref: compute_stable_ref(777, 42, "Button", "Cancel", "btn_cancel", 0),
+                pid: 777,
                 hwnd: 42,
                 role: "Button".into(),
                 name: "Cancel".into(),
@@ -2047,6 +2187,7 @@ mod tests {
             UiNode {
                 id: 9,
                 stable_ref: ref_save.clone(),
+                pid: 777,
                 hwnd: 42,
                 role: "Button".into(),
                 name: "Save".into(),
@@ -2064,6 +2205,10 @@ mod tests {
         assert_eq!(found.id, 9);
         assert_eq!(found.name, "Save");
 
+        // Nếu pid khác (tái sử dụng HWND), ref cũ không được khớp nhầm
+        let wrong_pid_ref = compute_stable_ref(888, 42, "Button", "Save", "btn_save", 0);
+        assert!(resolve_node_in_slice(&moved_nodes, None, Some(&wrong_pid_ref), None).is_none());
+
         // Tìm theo target ngữ nghĩa {role, name}
         let tgt = NodeTarget {
             role: Some("Button".into()),
@@ -2073,5 +2218,18 @@ mod tests {
         let found2 = resolve_node_in_slice(&moved_nodes, None, None, Some(&tgt))
             .expect("Phải tìm được bằng target ngữ nghĩa");
         assert_eq!(found2.id, 1);
+    }
+
+    #[test]
+    fn click_query_auto_focus_defaults_to_false() {
+        let step: BatchStep = serde_json::from_value(serde_json::json!({
+            "op": "click_query",
+            "query": "Save"
+        }))
+        .expect("Parse click_query thất bại");
+        match step {
+            BatchStep::ClickQuery { auto_focus, .. } => assert!(!auto_focus),
+            _ => panic!("Sai variant"),
+        }
     }
 }

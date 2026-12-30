@@ -30,6 +30,8 @@ pub struct UiNode {
     #[serde(default)]
     pub stable_ref: String,
     #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
     pub hwnd: isize,
     pub role: String,
     pub name: String,
@@ -41,8 +43,9 @@ pub struct UiNode {
     pub is_password: bool,
 }
 
-/// Tạo mã tham chiếu ổn định cho phần tử UI (không đổi khi tọa độ dịch nhẹ hoặc node_id đánh số lại)
+/// Tạo mã tham chiếu ổn định cho phần tử UI gắn chặt pid + hwnd (chống tái sử dụng HWND sau khi app đóng)
 pub fn compute_stable_ref(
+    pid: u32,
     hwnd: isize,
     role: &str,
     name: &str,
@@ -50,7 +53,8 @@ pub fn compute_stable_ref(
     occurrence: u32,
 ) -> String {
     let key = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
+        pid,
         hwnd,
         role.trim(),
         name.trim(),
@@ -316,6 +320,14 @@ fn walk_window_uia(
     let walker: IUIAutomationTreeWalker =
         unsafe { auto.ControlViewWalker() }.map_err(|e| format!("ControlViewWalker: {}", e))?;
 
+    let mut owner_pid: u32 = 0;
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd_val as windows_sys::Win32::Foundation::HWND,
+            &mut owner_pid,
+        );
+    }
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(150, 3000));
     let mut nodes: Vec<UiNode> = Vec::with_capacity(max_nodes.min(256));
     let mut truncated = false;
@@ -390,10 +402,12 @@ fn walk_window_uia(
                     *entry += 1;
                     cur
                 };
-                let stable_ref = compute_stable_ref(hwnd_val, role, &short_name, &short_aid, occ);
+                let stable_ref =
+                    compute_stable_ref(owner_pid, hwnd_val, role, &short_name, &short_aid, occ);
                 nodes.push(UiNode {
                     id: next_id,
                     stable_ref,
+                    pid: owner_pid,
                     hwnd: hwnd_val,
                     role: role.to_string(),
                     name: short_name,
@@ -483,7 +497,8 @@ mod tests {
     fn tree_diff_prunes_unchanged_nodes() {
         let n1 = UiNode {
             id: 1,
-            stable_ref: compute_stable_ref(100, "Button", "Save", "btn_save", 0),
+            stable_ref: compute_stable_ref(500, 100, "Button", "Save", "btn_save", 0),
+            pid: 500,
             hwnd: 100,
             role: "Button".into(),
             name: "Save".into(),
@@ -495,7 +510,8 @@ mod tests {
         };
         let n2 = UiNode {
             id: 2,
-            stable_ref: compute_stable_ref(100, "Button", "Cancel", "btn_cancel", 0),
+            stable_ref: compute_stable_ref(500, 100, "Button", "Cancel", "btn_cancel", 0),
+            pid: 500,
             hwnd: 100,
             role: "Button".into(),
             name: "Cancel".into(),
@@ -507,7 +523,8 @@ mod tests {
         };
         let n3 = UiNode {
             id: 3,
-            stable_ref: compute_stable_ref(100, "Text", "Saved!", "", 0),
+            stable_ref: compute_stable_ref(500, 100, "Text", "Saved!", "", 0),
+            pid: 500,
             hwnd: 100,
             role: "Text".into(),
             name: "Saved!".into(),
@@ -527,10 +544,12 @@ mod tests {
         assert!(looks_like_password_field("Edit", "Nhập mật khẩu", ""));
         assert!(!looks_like_password_field("Button", "Password Help", ""));
 
-        // Đảm bảo stable_ref không đổi khi tọa độ dịch chuyển nhưng khác biệt khi xuất hiện lần 2
-        let moved_ref = compute_stable_ref(100, "Button", "Save", "btn_save", 0);
-        let second_ref = compute_stable_ref(100, "Button", "Save", "btn_save", 1);
+        // Đảm bảo stable_ref không đổi khi tọa độ dịch chuyển, nhưng đổi khi khác occurrence hoặc khác pid (chống tái sử dụng HWND)
+        let moved_ref = compute_stable_ref(500, 100, "Button", "Save", "btn_save", 0);
+        let second_ref = compute_stable_ref(500, 100, "Button", "Save", "btn_save", 1);
+        let reused_hwnd_ref = compute_stable_ref(999, 100, "Button", "Save", "btn_save", 0);
         assert_eq!(n1.stable_ref, moved_ref);
         assert_ne!(n1.stable_ref, second_ref);
+        assert_ne!(n1.stable_ref, reused_hwnd_ref);
     }
 }

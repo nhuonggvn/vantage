@@ -352,19 +352,21 @@ fn handle_find(state: Arc<AppState>, args: Value) -> Value {
         use_ocr,
         max_windows,
     ) {
-        Ok((matches, _)) => {
+        Ok(out) => {
             if highlight {
-                if let Some(first) = matches.first() {
+                if let Some(first) = out.matches.first() {
                     state.overlay.flash_box(topo.virtual_bounds, first.bounds);
                 }
             }
             let mut payload = json!({
                 "query": query,
                 "scope": scope,
-                "count": matches.len(),
-                "matches": matches
+                "scanned_windows": out.scanned_windows,
+                "truncated": out.truncated,
+                "count": out.matches.len(),
+                "matches": out.matches
             });
-            if matches.is_empty() && scope == FindScope::Active {
+            if out.matches.is_empty() && scope == FindScope::Active {
                 payload["hint"] = json!(
                     "Không thấy trong cửa sổ foreground. Thử lại với scope='all_visible' hoặc target_window để tìm xuyên cửa sổ."
                 );
@@ -397,6 +399,11 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let verify = args.get("verify").and_then(|v| v.as_bool()).unwrap_or(false);
+    let require_verify = args
+        .get("require_verify")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let trace = args.get("trace").and_then(|v| v.as_bool()).unwrap_or(false);
     let expect: Option<VerifyExpect> = args
         .get("expect")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -445,6 +452,8 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         background,
         abort_on_mouse_move,
         verify,
+        require_verify,
+        trace,
         expect,
         confirm_token,
     };

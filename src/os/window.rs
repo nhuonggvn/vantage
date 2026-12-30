@@ -15,11 +15,12 @@ use windows_sys::Win32::{
         QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, GA_ROOT, GetAncestor,
-        GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE,
-        SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        SWP_NOZORDER, WM_CLOSE, WindowFromPoint,
+        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER,
+        GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, WM_CLOSE, WS_CAPTION,
+        WS_POPUP, WindowFromPoint,
     },
 };
 
@@ -152,6 +153,86 @@ pub fn window_at_point(x: i32, y: i32) -> Option<WindowInfo> {
     }
 }
 
+fn read_class_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Phân loại thuần (dễ unit test): chỉ cho phép popup/menu/tooltip không phải modal dialog
+pub fn is_non_modal_popup_class_and_style(class_name: &str, style: u32, same_owner: bool) -> bool {
+    let cls = class_name.trim();
+    // Hộp thoại modal chuẩn Windows (#32770) luôn bị coi là che khuất (không bao giờ bấm xuyên qua)
+    if cls == "#32770" {
+        return false;
+    }
+    // Menu xổ xuống / danh sách ComboBox / Tooltip của Windows
+    if matches!(
+        cls,
+        "#32768" | "ComboLBox" | "tooltips_class32" | "DropDown" | "MozillaDropShadowWindowClass"
+    ) {
+        return true;
+    }
+    // Popup không thanh tiêu đề (borderless dropdown/autocomplete) có owner trỏ đúng về cửa sổ đích
+    let is_popup = (style & WS_POPUP) != 0;
+    let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+    same_owner && is_popup && !has_caption
+}
+
+/// Kiểm tra cửa sổ bị hit có phải popup/menu hợp lệ của cửa sổ đích (phân biệt rõ với modal dialog cùng pid)
+pub fn is_allowed_overlay_or_popup(hit_hwnd: isize, expected_hwnd: isize) -> bool {
+    if hit_hwnd == expected_hwnd || hit_hwnd == 0 {
+        return true;
+    }
+    unsafe {
+        let hit_root = {
+            let r = GetAncestor(hit_hwnd as HWND, GA_ROOT);
+            if r.is_null() { hit_hwnd as HWND } else { r }
+        };
+        let exp_root = {
+            let r = GetAncestor(expected_hwnd as HWND, GA_ROOT);
+            if r.is_null() { expected_hwnd as HWND } else { r }
+        };
+        if hit_root == exp_root {
+            return true;
+        }
+        let title = read_window_title(hit_root);
+        if title.starts_with("Vantage.Overlay") {
+            return true;
+        }
+        let mut hit_pid: u32 = 0;
+        let mut exp_pid: u32 = 0;
+        GetWindowThreadProcessId(hit_root, &mut hit_pid);
+        GetWindowThreadProcessId(exp_root, &mut exp_pid);
+        if hit_pid == 0 || hit_pid != exp_pid {
+            return false;
+        }
+
+        // Kiểm tra chuỗi owner (tối đa 4 cấp) xem có trỏ về cửa sổ đích không
+        let mut same_owner = false;
+        let mut cur = GetWindow(hit_root, GW_OWNER);
+        for _ in 0..4 {
+            if cur.is_null() {
+                break;
+            }
+            if cur == exp_root {
+                same_owner = true;
+                break;
+            }
+            cur = GetWindow(cur, GW_OWNER);
+        }
+
+        let class_name = read_class_name(hit_root);
+        let style = GetWindowLongW(hit_root, GWL_STYLE) as u32;
+        is_non_modal_popup_class_and_style(&class_name, style, same_owner)
+    }
+}
+
 /// Liệt kê tất cả cửa sổ người dùng đang mở (loại bỏ cửa sổ hệ thống vô hình và UWP cloaked)
 pub fn list_windows(filter: Option<&str>) -> Vec<WindowInfo> {
     struct Ctx {
@@ -179,8 +260,8 @@ pub fn list_windows(filter: Option<&str>) -> Vec<WindowInfo> {
             return 1;
         }
         if let Some(info) = inspect_window(hwnd) {
-            // Bỏ qua chính lớp phủ overlay của Vantage nếu có
-            if info.title.starts_with("Vantage.Overlay") {
+            // Bỏ qua chính lớp phủ overlay và tiến trình của vantage
+            if info.title.starts_with("Vantage.Overlay") || info.pid == std::process::id() {
                 return 1;
             }
             if let Some(ref f) = ctx.filter_lower {
@@ -266,18 +347,20 @@ pub fn focus_window(hwnd_val: isize) -> Result<WindowInfo, String> {
 
     attempt_focus();
 
-    // Chờ xác thực cửa sổ thực sự lên foreground (tối đa 160ms, thử lại 1 lần ở mốc 70ms)
-    let deadline = Instant::now() + Duration::from_millis(160);
-    let mut retried = false;
+    // Chờ xác thực cửa sổ thực sự lên foreground (tối đa 450ms, nhịp 25ms, thử lại ở 150ms & 300ms)
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(450);
+    let mut retries_done = 0u8;
     while Instant::now() < deadline {
         if unsafe { GetForegroundWindow() } == hwnd {
             break;
         }
-        if !retried && deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(90) {
-            retried = true;
+        let elapsed = start.elapsed().as_millis();
+        if (retries_done == 0 && elapsed >= 150) || (retries_done == 1 && elapsed >= 300) {
+            retries_done += 1;
             attempt_focus();
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(25));
     }
 
     inspect_window(hwnd).ok_or_else(|| "Không đọc được trạng thái cửa sổ sau khi focus".to_string())
@@ -351,5 +434,23 @@ pub fn launch_app_or_url(target: &str, args: Option<&[String]>) -> Result<String
                 .map_err(|e| format!("Không thể khởi chạy '{}': {}", trimmed, e))?;
             Ok(format!("Đã khởi chạy qua Windows Shell: {}", trimmed))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_classifier_blocks_same_pid_modal_dialog() {
+        // Modal dialog #32770 hoặc dialog có thanh tiêu đề WS_CAPTION luôn phải bị báo occluded
+        assert!(!is_non_modal_popup_class_and_style("#32770", WS_POPUP | WS_CAPTION, true));
+        assert!(!is_non_modal_popup_class_and_style("Chrome_WidgetWin_1", WS_POPUP | WS_CAPTION, true));
+        // Cửa sổ thường không có owner trỏ về target phải bị báo occluded
+        assert!(!is_non_modal_popup_class_and_style("Chrome_WidgetWin_1", WS_POPUP, false));
+        // Popup menu / dropdown / tooltip hoặc borderless owned popup mới được cho qua
+        assert!(is_non_modal_popup_class_and_style("#32768", WS_POPUP, true));
+        assert!(is_non_modal_popup_class_and_style("tooltips_class32", WS_POPUP, false));
+        assert!(is_non_modal_popup_class_and_style("Chrome_WidgetWin_2", WS_POPUP, true));
     }
 }

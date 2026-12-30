@@ -179,8 +179,8 @@ Clipboard I/O  : OK
 | # | Tool | Description |
 | :-: | :--- | :--- |
 | 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
-| 2 | `desktop_find` | Cross-window hybrid **UIA + WinRT OCR** locator (`scope=active \| window \| all_visible`, `DWMWA_CLOAKED` filter, diacritic-folded fuzzy match) returning stable `ref`, `hwnd`, `monitor_index`, and exact physical coordinates in `~56 tokens` with zero image upload. |
-| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `WindowFromPoint` occlusion hit-test, **Act → Verify** (`verify`/`expect`), stable `ref` auto-rescan, ambiguity guard, `dry_run`, `background` mode, and per-step structured reports. |
+| 2 | `desktop_find` | Cross-window hybrid **UIA + WinRT OCR** locator (`scope=active \| window \| all_visible`, `1.5s` total budget, `DWMWA_CLOAKED` filter, IoU+containment dedupe) returning pid+hwnd stable `ref`, `hwnd`, `monitor_index`, `scanned_windows`, `truncated`, and exact physical coordinates in `~56 tokens`. |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, modal-safe `WindowFromPoint` hit-test, **Act → Verify** (`verify`/`expect`/`require_verify`), truly compact default output (omits `steps[]`/`logs[]` unless `trace=true` or error), stable `ref` auto-rescan, ambiguity guard, `dry_run`, and `background` mode. |
 | 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
 | 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
 | 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, `pixel_settled`). |
@@ -337,7 +337,7 @@ cargo test --all-targets
 
 - [x] **v0.1** — Pure-Rust MCP server, Per-Monitor V2 Mixed-DPI, BFS 16-level UIA Diff, WinRT OCR, 25-step Batch, OWASP LLM06, Double-Esc Watchdog
 - [x] **v0.2.1** — Single-turn `click_query` (2x faster end-to-end), `LLKHF_INJECTED`/`LLMHF_INJECTED` IME filter (fixes Vietnamese IME false interrupts), Skydive-style Double-Esc default session lock
-- [x] **v0.3.0** — Cross-window `desktop_find` &amp; `click_query` (`scope=all_visible|window`, `auto_focus`, ambiguity guard), stable element `ref` with auto-rescan, `WindowFromPoint` occlusion hit-test &amp; `virtual_bounds` clamp, Act → Verify loop with per-step reports, detailed MCP `steps` schema &amp; Tool Annotations
+- [x] **v0.3.1** — Truly compact batch default (omits `steps[]`/`logs[]` unless `trace=true` or error), `require_verify` strict toggle, `1.5s` `all_visible` budget with `scanned_windows`/`truncated`, modal-safe popup hit-test, 450ms focus verify (`foreground_denied`), `pid`-bound `ref`, overlap-safe IoU+containment dedupe, `auto_focus=false` default with mandatory re-grounding, fixture-based QA & CI size budget ([CHANGELOG.md](CHANGELOG.md))
 - [ ] **v0.4** — Floating Win32 Status Pill, expanded background UIA patterns (`Toggle`, `Selection`, `Scroll`, `Text`), lightweight opt-in Browser CDP bridge, zero-copy DXGI / WGC capture &amp; reproducible benchmark suite
 
 ---

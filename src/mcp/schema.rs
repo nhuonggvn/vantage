@@ -1,4 +1,4 @@
-// Định nghĩa JSON Schema tự mô tả chi tiết + MCP Tool Annotations cho 11 Tools của vantage
+// Định nghĩa JSON Schema phẳng, cô đọng (<12KB) + MCP Tool Annotations cho 11 Tools của vantage
 use serde_json::{Value, json};
 
 pub fn list_tools_payload() -> Value {
@@ -22,9 +22,9 @@ pub fn list_tools_payload() -> Value {
 fn tool_desktop_observe() -> Value {
     json!({
         "name": "desktop_observe",
-        "description": "Quan sát màn hình tốc độ cao: trả về frame_id, cửa sổ foreground, cấu trúc đa màn hình DPI, Pruned UIA Tree (diff tiết kiệm token hoặc full) và tùy chọn ảnh (none / roi / full).",
+        "description": "Observe desktop: frame_id, active window, multi-monitor DPI, Pruned UIA Tree (diff/full), password redaction, and optional none/roi/full image.",
         "annotations": {
-            "title": "Observe Desktop & UIA Tree",
+            "title": "Observe Desktop & UIA",
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -33,8 +33,8 @@ fn tool_desktop_observe() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "monitor_index": { "type": "integer", "minimum": 0, "description": "Chỉ số màn hình (0 = màn hình chính). Bỏ trống để chọn màn hình chính." },
-                "image_mode": { "type": "string", "enum": ["none", "full", "roi"], "default": "none", "description": "none: chỉ lấy UIA/cửa sổ siêu nhẹ; full: chụp toàn màn hình; roi: cắt vùng nhỏ sắc nét." },
+                "monitor_index": { "type": "integer", "minimum": 0 },
+                "image_mode": { "type": "string", "enum": ["none", "full", "roi"], "default": "none" },
                 "roi": {
                     "type": "object",
                     "properties": {
@@ -45,13 +45,13 @@ fn tool_desktop_observe() -> Value {
                     },
                     "required": ["x", "y", "width", "height"]
                 },
-                "max_edge": { "type": "integer", "default": 1920, "description": "Giới hạn cạnh dài ảnh JPEG (mặc định 1920 giữ chữ 2K sắc nét)." },
+                "max_edge": { "type": "integer", "default": 1920 },
                 "jpeg_quality": { "type": "integer", "default": 82, "minimum": 35, "maximum": 95 },
-                "uia_mode": { "type": "string", "enum": ["diff", "full", "none"], "default": "diff", "description": "diff: chỉ trả phần tử UI thay đổi so với lượt trước; full: toàn bộ cây UIA; none: bỏ qua UIA." },
+                "uia_mode": { "type": "string", "enum": ["diff", "full", "none"], "default": "diff" },
                 "max_nodes": { "type": "integer", "default": 180, "minimum": 10, "maximum": 500 },
-                "include_ocr": { "type": "boolean", "default": false, "description": "Chạy thêm WinRT OCR cục bộ trên vùng chụp." },
-                "compact": { "type": "boolean", "default": true, "description": "Nén phản hồi (giảm 3-4x token): dùng dòng UIA ngắn `#id|role|label|x,y,wxh` và ẩn mảng monitors khi topology không đổi." },
-                "redact_passwords": { "type": "boolean", "default": true, "description": "Tự động tô đen các ô mật khẩu (IsPassword) trên ảnh trước khi chạy OCR hoặc gửi ra ngoài." }
+                "include_ocr": { "type": "boolean", "default": false },
+                "compact": { "type": "boolean", "default": true, "description": "Compact #id|role|label|x,y,wxh lines and omit unchanged monitors." },
+                "redact_passwords": { "type": "boolean", "default": true }
             }
         }
     })
@@ -60,9 +60,9 @@ fn tool_desktop_observe() -> Value {
 fn tool_desktop_find() -> Value {
     json!({
         "name": "desktop_find",
-        "description": "Tìm nút, ô nhập liệu, cửa sổ hoặc dòng chữ bằng bộ máy lai UIA + WinRT OCR (hỗ trợ tìm xuyên cửa sổ scope=all_visible/window), trả về stable ref, node_id, hwnd, monitor_index và tọa độ tâm pixel vật lý.",
+        "description": "Hybrid UIA + WinRT OCR locator across active/window/all_visible scopes (1.5s budget, early-exit on exact UIA match >=95). Returns ref, node_id, hwnd, monitor_index, scanned_windows, truncated.",
         "annotations": {
-            "title": "Find UI Element (Cross-Window UIA+OCR)",
+            "title": "Find UI Element",
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -71,14 +71,14 @@ fn tool_desktop_find() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Từ khóa văn bản, tên nút, tiêu đề cửa sổ hoặc automation_id cần tìm." },
-                "role": { "type": "string", "description": "Lọc theo vai trò UIA (Button, Edit, TabItem, MenuItem, Link, Text, Window...)." },
-                "scope": { "type": "string", "enum": ["active", "window", "all_visible"], "default": "active", "description": "active: chỉ cửa sổ foreground; window: quét đúng cửa sổ target_window; all_visible: quét xuyên mọi cửa sổ đang hiển thị (bỏ qua minimized/cloaked)." },
-                "target_window": { "type": "string", "description": "Tên tiêu đề, process, PID hoặc hex HWND khi scope='window'." },
-                "max_windows": { "type": "integer", "default": 8, "minimum": 1, "maximum": 15, "description": "Số cửa sổ tối đa khi scope='all_visible'." },
-                "use_ocr": { "type": "boolean", "default": true, "description": "Bật WinRT OCR dự phòng cho canvas, web app, Google Sheets." },
+                "query": { "type": "string" },
+                "role": { "type": "string" },
+                "scope": { "type": "string", "enum": ["active", "window", "all_visible"], "default": "active" },
+                "target_window": { "type": "string", "description": "Title/process/PID/hex HWND for scope='window'." },
+                "max_windows": { "type": "integer", "default": 8, "minimum": 1, "maximum": 15 },
+                "use_ocr": { "type": "boolean", "default": true },
                 "monitor_index": { "type": "integer", "minimum": 0 },
-                "highlight": { "type": "boolean", "default": true, "description": "Tự khoanh khung phát sáng kết quả tìm thấy trên màn hình." }
+                "highlight": { "type": "boolean", "default": true }
             },
             "required": ["query"]
         }
@@ -90,54 +90,44 @@ fn step_item_properties() -> Value {
         "op": {
             "type": "string",
             "enum": [
-                "click_point",
-                "click_node",
-                "click_query",
-                "set_node_value",
-                "move",
-                "drag",
-                "scroll",
-                "type_text",
-                "press_key",
-                "clipboard_paste",
-                "focus_window",
-                "wait",
-                "wait_for"
+                "click_point", "click_node", "click_query", "set_node_value",
+                "move", "drag", "scroll", "type_text", "press_key",
+                "clipboard_paste", "focus_window", "wait", "wait_for"
             ]
         },
-        "x": { "type": "number", "description": "Tọa độ X (cho click_point, move, scroll)." },
-        "y": { "type": "number", "description": "Tọa độ Y (cho click_point, move, scroll)." },
-        "from_x": { "type": "number", "description": "Điểm đầu X (cho drag)." },
-        "from_y": { "type": "number", "description": "Điểm đầu Y (cho drag)." },
-        "to_x": { "type": "number", "description": "Điểm cuối X (cho drag)." },
-        "to_y": { "type": "number", "description": "Điểm cuối Y (cho drag)." },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "from_x": { "type": "number" },
+        "from_y": { "type": "number" },
+        "to_x": { "type": "number" },
+        "to_y": { "type": "number" },
         "normalized": { "type": "boolean", "default": false },
         "monitor_index": { "type": "integer", "minimum": 0 },
         "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
         "count": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 },
-        "steps": { "type": "integer", "minimum": 6, "maximum": 40, "description": "Số nhịp nội suy (cho drag)." },
-        "delta": { "type": "integer", "description": "Số khấc cuộn: dương=lên, âm=xuống (cho scroll)." },
-        "node_id": { "type": "integer", "description": "ID tạm từ desktop_observe (cho click_node, set_node_value)." },
-        "ref": { "type": "string", "description": "Mã tham chiếu ổn định ref_xxx từ desktop_find (chịu được UI đổi nhẹ)." },
-        "target": { "description": "Chuỗi tên/process/HWND cho focus_window hoặc wait_for; hoặc object {role,name,index} cho click_node/set_node_value." },
+        "steps": { "type": "integer", "minimum": 6, "maximum": 40 },
+        "delta": { "type": "integer" },
+        "node_id": { "type": "integer" },
+        "ref": { "type": "string", "description": "Stable pid+hwnd ref_xxx from desktop_find." },
+        "target": { "description": "Window selector string (focus_window/wait_for) or {role,name,index} (click_node/set_node_value)." },
         "anchor": { "type": "string", "enum": ["center", "left", "right", "top", "bottom"], "default": "center" },
         "auto_rescan": { "type": "boolean", "default": true },
         "prefer_invoke": { "type": "boolean", "default": false },
         "fallback_to_input": { "type": "boolean", "default": false },
-        "query": { "type": "string", "description": "Từ khóa tìm kiếm (cho click_query)." },
-        "role": { "type": "string", "description": "Vai trò UIA lọc thêm (cho click_query)." },
+        "query": { "type": "string" },
+        "role": { "type": "string" },
         "scope": { "type": "string", "enum": ["active", "window", "all_visible"], "default": "active" },
-        "target_window": { "type": "string", "description": "Cửa sổ mục tiêu khi click_query dùng scope='window'." },
-        "auto_focus": { "type": "boolean", "default": true },
+        "target_window": { "type": "string" },
+        "auto_focus": { "type": "boolean", "default": false, "description": "Focus & re-ground background match before click (changes foreground)." },
         "use_ocr": { "type": "boolean", "default": true },
         "min_score": { "type": "integer", "default": 70, "minimum": 1, "maximum": 100 },
         "allow_ambiguous": { "type": "boolean", "default": false },
         "retries": { "type": "integer", "default": 0, "minimum": 0, "maximum": 3 },
-        "check_occlusion": { "type": "boolean", "description": "Kiểm tra WindowFromPoint trước khi click_point." },
-        "target_label": { "type": "string", "description": "Nhãn nút phục vụ kiểm duyệt OWASP LLM06." },
-        "text": { "type": "string", "description": "Nội dung văn bản (cho type_text, clipboard_paste, set_node_value)." },
-        "chord": { "type": "array", "items": { "type": "string" }, "description": "Mảng phím nhấn đồng thời cho press_key, ví dụ [\"Ctrl\", \"v\"] hoặc [\"Enter\"]." },
-        "ms": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Thời gian chờ ms (cho wait)." },
+        "check_occlusion": { "type": "boolean" },
+        "target_label": { "type": "string" },
+        "text": { "type": "string" },
+        "chord": { "type": "array", "items": { "type": "string" }, "description": "Key array for press_key, e.g. [\"Ctrl\",\"v\"]." },
+        "ms": { "type": "integer", "minimum": 1, "maximum": 5000 },
         "condition": { "type": "string", "enum": ["window_contains", "uia_text", "ocr_text", "pixel_changed", "pixel_settled"] },
         "timeout_ms": { "type": "integer", "default": 3000 }
     })
@@ -146,9 +136,9 @@ fn step_item_properties() -> Value {
 fn tool_desktop_act_batch() -> Value {
     json!({
         "name": "desktop_act_batch",
-        "description": "Thực thi chuỗi 1 đến 25 thao tác liên tiếp tốc độ cao với DisplayFrameFence, Hit-Test WindowFromPoint, Act->Verify, Visual Overlay, Double-Esc Kill Switch và OWASP LLM06. Trả kết quả chi tiết từng bước trong mảng `steps`.",
+        "description": "Execute 1-25 desktop steps with FrameFence, WindowFromPoint occlusion guard, Act->Verify, dry_run, background UIA, Double-Esc & OWASP LLM06. Compact by default; set trace=true for full steps[].",
         "annotations": {
-            "title": "Execute Batched Desktop Actions",
+            "title": "Execute Desktop Batch",
             "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": false,
@@ -161,19 +151,20 @@ fn tool_desktop_act_batch() -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 25,
-                    "description": "Danh sách bước hành động (bắt buộc khóa `op`): click_point{x,y,button?,count?,normalized?,monitor_index?,target_label?,check_occlusion?} | click_node{node_id?|ref?|target?:{role?,name?,index?},anchor?,auto_rescan?,button?,count?,prefer_invoke?} | click_query{query,role?,scope?,target_window?,auto_focus?,use_ocr?,anchor?,min_score?,allow_ambiguous?,retries?,button?,count?} | set_node_value{node_id?|ref?|target?,text,fallback_to_input?,auto_rescan?} | move{x,y,normalized?,monitor_index?} | drag{from_x,from_y,to_x,to_y,steps?,button?} | scroll{x,y,delta} | type_text{text} | press_key{chord:string[]} | clipboard_paste{text} | focus_window{target:string} | wait{ms:int} | wait_for{condition,target?,timeout_ms?}.",
+                    "description": "Ops: click_point{x,y} | click_node{node_id?|ref?|target?} | click_query{query,scope?,auto_focus?} | set_node_value{node_id?|ref?,text} | move{x,y} | drag{from_x,from_y,to_x,to_y} | scroll{x,y,delta} | type_text{text} | press_key{chord:string[]} | clipboard_paste{text} | focus_window{target} | wait{ms} | wait_for{condition,target?}.",
                     "items": {
                         "type": "object",
                         "required": ["op"],
                         "properties": step_item_properties()
                     }
                 },
-                "frame_id": { "type": "integer", "description": "frame_id gần nhất từ desktop_observe để kiểm tra DisplayFrameFence." },
-                "fence_mode": { "type": "string", "enum": ["relaxed", "strict"], "default": "relaxed", "description": "strict: chặn ngay nếu cửa sổ foreground đổi hoặc bị che; relaxed: cho phép UI thay đổi." },
-                "verify": { "type": "boolean", "default": false, "description": "Bật vòng kiểm chứng Act->Verify sau từng bước tương tác (trả verified: true/false)." },
+                "frame_id": { "type": "integer" },
+                "fence_mode": { "type": "string", "enum": ["relaxed", "strict"], "default": "relaxed" },
+                "verify": { "type": "boolean", "default": false, "description": "Enable post-action verification (returns verified: true/false)." },
+                "require_verify": { "type": "boolean", "default": false, "description": "If true and verified=false, return status='verify_failed' (default false keeps status='completed')." },
+                "trace": { "type": "boolean", "default": false, "description": "Include per-step steps[] details on success (always included on error)." },
                 "expect": {
                     "type": "object",
-                    "description": "Điều kiện xác nhận kết quả sau chuỗi batch (nếu không thỏa, verified=false).",
                     "properties": {
                         "uia_changed": { "type": "boolean" },
                         "pixel_changed": { "type": "boolean" },
@@ -181,13 +172,13 @@ fn tool_desktop_act_batch() -> Value {
                         "window_title_contains": { "type": "string" }
                     }
                 },
-                "highlight": { "type": "boolean", "default": true, "description": "Nháy khung highlight mục tiêu trên Win32 Overlay trước khi bấm." },
-                "dry_run": { "type": "boolean", "default": false, "description": "Chỉ kiểm tra OWASP và vẽ trước lộ trình màu hổ phách trên Overlay, không gửi input thật." },
-                "background": { "type": "boolean", "default": false, "description": "Chế độ nền: chỉ dùng UIA InvokePattern / ValuePattern để tương tác mà không giật con trỏ chuột của người dùng." },
-                "abort_on_mouse_move": { "type": "boolean", "default": false, "description": "Mặc định false (chuẩn Skydive chỉ bấm Double-Esc mới ngắt/khóa); đặt true nếu muốn di chuột/gõ phím cũng tạm dừng batch." },
-                "return_image": { "type": "boolean", "default": false, "description": "Chụp ảnh xác nhận ngay sau khi hoàn tất chuỗi bước." },
+                "highlight": { "type": "boolean", "default": true },
+                "dry_run": { "type": "boolean", "default": false },
+                "background": { "type": "boolean", "default": false },
+                "abort_on_mouse_move": { "type": "boolean", "default": false },
+                "return_image": { "type": "boolean", "default": false },
                 "monitor_index": { "type": "integer", "minimum": 0 },
-                "confirm_token": { "type": "string", "description": "Truyền \"ALLOW_RISKY\" chỉ khi người dùng đã xác nhận thao tác có rủi ro OWASP LLM06." }
+                "confirm_token": { "type": "string", "description": "Pass \"ALLOW_RISKY\" after user confirmation." }
             },
             "required": ["steps"]
         }
@@ -197,7 +188,7 @@ fn tool_desktop_act_batch() -> Value {
 fn tool_window_manage() -> Value {
     json!({
         "name": "window_manage",
-        "description": "Quản lý cửa sổ Windows native siêu tốc: liệt kê, focus (có xác thực foreground), khởi chạy app/URL, đóng, thu nhỏ, phóng to, di chuyển/đổi kích thước theo tọa độ vật lý.",
+        "description": "Manage Windows native windows: list, active, focus (450ms verified), launch, close, minimize, maximize, resize_move.",
         "annotations": {
             "title": "Manage Windows",
             "readOnlyHint": false,
@@ -209,7 +200,7 @@ fn tool_window_manage() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "active", "focus", "launch", "close", "minimize", "maximize", "resize_move"] },
-                "target": { "type": "string", "description": "Tên tiêu đề, tên process (brave.exe), PID, hex HWND (0x...) hoặc đường dẫn/URL cho launch." },
+                "target": { "type": "string" },
                 "args": { "type": "array", "items": { "type": "string" } },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },
@@ -224,9 +215,9 @@ fn tool_window_manage() -> Value {
 fn tool_clipboard_io() -> Value {
     json!({
         "name": "clipboard_io",
-        "description": "Đọc hoặc ghi văn bản Unicode/TSV trực tiếp vào Win32 Clipboard trong dưới 2ms (tối ưu cho tiếng Việt có dấu và dán bảng tính).",
+        "description": "Read/write UTF-16 Unicode or TSV text directly via Win32 Clipboard (<2ms).",
         "annotations": {
-            "title": "Read/Write Clipboard",
+            "title": "Clipboard I/O",
             "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -236,7 +227,7 @@ fn tool_clipboard_io() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["read", "write"] },
-                "text": { "type": "string", "description": "Nội dung cần ghi khi action=write." }
+                "text": { "type": "string" }
             },
             "required": ["action"]
         }
@@ -246,9 +237,9 @@ fn tool_clipboard_io() -> Value {
 fn tool_desktop_wait_for() -> Value {
     json!({
         "name": "desktop_wait_for",
-        "description": "Chờ có điều kiện thông minh thay vì sleep mù: chờ cửa sổ active, chữ UIA xuất hiện, chữ OCR xuất hiện, pixel thay đổi hoặc màn hình đã tải xong ổn định.",
+        "description": "Poll until window_contains, uia_text, ocr_text, pixel_changed, or pixel_settled.",
         "annotations": {
-            "title": "Wait For UI Condition",
+            "title": "Wait For Condition",
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -258,7 +249,7 @@ fn tool_desktop_wait_for() -> Value {
             "type": "object",
             "properties": {
                 "condition": { "type": "string", "enum": ["window_contains", "uia_text", "ocr_text", "pixel_changed", "pixel_settled"] },
-                "target": { "type": "string", "description": "Từ khóa cho window_contains / uia_text / ocr_text." },
+                "target": { "type": "string" },
                 "timeout_ms": { "type": "integer", "default": 4000, "minimum": 100, "maximum": 15000 },
                 "poll_ms": { "type": "integer", "default": 100, "minimum": 40, "maximum": 500 },
                 "monitor_index": { "type": "integer", "minimum": 0 }
@@ -271,9 +262,9 @@ fn tool_desktop_wait_for() -> Value {
 fn tool_overlay_draw() -> Value {
     json!({
         "name": "overlay_draw",
-        "description": "Vẽ hoặc xóa khung highlight, vòng tròn, tâm ngắm trực tiếp lên màn hình qua Win32 Click-Through Overlay (ẩn khỏi ảnh chụp màn hình).",
+        "description": "Draw or clear box/circle/crosshair annotations on click-through Win32 Overlay (capture-excluded).",
         "annotations": {
-            "title": "Draw Visual Overlay",
+            "title": "Draw Overlay",
             "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -282,12 +273,8 @@ fn tool_overlay_draw() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "shapes": {
-                    "type": "array",
-                    "items": { "type": "object" },
-                    "description": "Danh sách hình (kind: box | circle | crosshair). Truyền mảng rỗng để xóa overlay."
-                },
-                "ttl_ms": { "type": "integer", "default": 2500, "description": "Thời gian tự ẩn (ms). Đặt 0 để giữ nguyên cho tới khi xóa." }
+                "shapes": { "type": "array", "items": { "type": "object" } },
+                "ttl_ms": { "type": "integer", "default": 2500 }
             },
             "required": ["shapes"]
         }
@@ -297,9 +284,9 @@ fn tool_overlay_draw() -> Value {
 fn tool_safety_control() -> Value {
     json!({
         "name": "safety_control",
-        "description": "Kiểm tra trạng thái Watchdog (Double-Esc Kill Switch + Physical Mouse Takeover) hoặc reset trạng thái khóa sau khi người dùng sẵn sàng tiếp tục.",
+        "description": "Inspect or reset Double-Esc Kill Switch and physical takeover watchdog.",
         "annotations": {
-            "title": "Safety Watchdog Control",
+            "title": "Safety Watchdog",
             "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -318,9 +305,9 @@ fn tool_safety_control() -> Value {
 fn tool_sys_process() -> Value {
     json!({
         "name": "sys_process",
-        "description": "Liệt kê tiến trình Windows kèm RAM tiêu thụ (MB) hoặc dừng tiến trình theo PID (có khóa an toàn OWASP LLM06).",
+        "description": "List Windows processes with RAM (MB) or kill by PID (OWASP LLM06 gated).",
         "annotations": {
-            "title": "Inspect or Terminate Processes",
+            "title": "Manage Processes",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": false,
@@ -343,9 +330,9 @@ fn tool_sys_process() -> Value {
 fn tool_sys_fs() -> Value {
     json!({
         "name": "sys_fs",
-        "description": "Đọc, liệt kê, ghi hoặc xóa tệp/thư mục cục bộ an toàn với kiểm duyệt thư mục hệ thống OWASP LLM06.",
+        "description": "Read, list, write, or delete local files with OWASP system-dir protection.",
         "annotations": {
-            "title": "Local Filesystem Operations",
+            "title": "Filesystem Operations",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": false,
@@ -367,9 +354,9 @@ fn tool_sys_fs() -> Value {
 fn tool_sys_shell() -> Value {
     json!({
         "name": "sys_shell",
-        "description": "Chạy lệnh PowerShell có giới hạn thời gian timeout và lớp kiểm duyệt OWASP LLM06 chống lệnh phá hủy.",
+        "description": "Run timeout-bounded PowerShell command guarded by OWASP LLM06 rules.",
         "annotations": {
-            "title": "Guarded PowerShell Execution",
+            "title": "Guarded PowerShell",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": false,

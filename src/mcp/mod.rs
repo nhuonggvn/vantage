@@ -7,11 +7,10 @@ use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const SERVER_INSTRUCTIONS: &str = "vantage MCP v0.3.0: Windows-native hybrid GUI & OS control server. \
-Use desktop_find(scope='all_visible') to locate elements across ALL visible windows with stable `ref`, `hwnd`, and `monitor_index`. \
-Use desktop_act_batch with op='click_query' (supports scope, auto_focus, ambiguity guard) or `ref` + `verify=true` for 1-turn verified actions with per-step reports and WindowFromPoint occlusion protection. \
-desktop_observe defaults to compact=true (3-4x fewer tokens) and redact_passwords=true. \
-Skydive-style safety: only Double-Esc locks the session (software/IME injected keys are filtered cleanly).";
+const SERVER_INSTRUCTIONS: &str = "vantage MCP v0.3.1: Windows-native hybrid GUI & OS control server. \
+Use desktop_find(scope='all_visible') to locate elements across visible windows (1.5s budget, early-exit on exact UIA match >=95) with pid+hwnd stable `ref`, `hwnd`, and `monitor_index`. \
+Use desktop_act_batch with `click_query` (`auto_focus` defaults false), `ref`, `verify`, `require_verify`, and `trace` (compact by default; full `steps[]` on error or `trace=true`). \
+WindowFromPoint occlusion guard blocks clicks through modal dialogs while allowing non-modal owned popups/menus.";
 
 pub async fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new();

@@ -2,6 +2,81 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Cửa sổ fixture độc lập (Notepad) có RAII Drop guard tự dọn sạch kể cả khi test panic
+/// Hỗ trợ cả Windows 10 classic Notepad lẫn Windows 11 packaged Notepad (có thể đổi PID sau khi launch)
+struct WindowFixture {
+    child: Child,
+    pid: u32,
+    known_hwnds_before: Vec<i64>,
+    discovered_hwnd: Option<i64>,
+}
+
+impl WindowFixture {
+    fn spawn_notepad(mcp: &mut McpClient) -> Self {
+        let mut known = Vec::new();
+        let (err, list, _) = mcp.call_tool("window_manage", json!({ "action": "list", "target": "notepad" }));
+        if !err {
+            if let Some(arr) = list["windows"].as_array() {
+                for w in arr {
+                    if let Some(h) = w["hwnd"].as_i64() {
+                        known.push(h);
+                    }
+                }
+            }
+        }
+        let child = Command::new("notepad.exe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Không thể khởi chạy fixture notepad.exe");
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            known_hwnds_before: known,
+            discovered_hwnd: None,
+        }
+    }
+
+    fn wait_window(&mut self, mcp: &mut McpClient) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let (err, list, _) = mcp.call_tool("window_manage", json!({ "action": "list", "target": "notepad" }));
+            if !err {
+                if let Some(arr) = list["windows"].as_array() {
+                    let found = arr
+                        .iter()
+                        .find(|w| w["pid"].as_u64() == Some(self.pid as u64))
+                        .or_else(|| {
+                            arr.iter().find(|w| {
+                                w["hwnd"]
+                                    .as_i64()
+                                    .map(|h| !self.known_hwnds_before.contains(&h))
+                                    .unwrap_or(false)
+                            })
+                        });
+                    if let Some(w) = found {
+                        self.discovered_hwnd = w["hwnd"].as_i64();
+                        return w.clone();
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        panic!("Fixture notepad (pid={}) không hiển thị cửa sổ trong 5s", self.pid);
+    }
+}
+
+impl Drop for WindowFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 struct McpClient {
     child: Child,
@@ -90,9 +165,15 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     assert_eq!(init["result"]["serverInfo"]["name"], "vantage-mcp");
 
     let list = mcp.request("tools/list", json!({}));
+    let list_json_bytes = serde_json::to_string(&list["result"]).unwrap().len();
+    assert!(
+        list_json_bytes < 12_288,
+        "tools/list phình vượt ngân sách 12 KB: {} bytes",
+        list_json_bytes
+    );
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11);
-    // Xác nhận mọi tool đều có MCP annotations và desktop_act_batch mô tả chi tiết từng op
+    // Xác nhận mọi tool đều có MCP annotations và schema desktop_act_batch có đủ trường cốt lõi
     for t in tools {
         assert!(
             t.get("annotations").and_then(|a| a.get("readOnlyHint")).is_some(),
@@ -104,15 +185,14 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
         .iter()
         .find(|t| t["name"] == "desktop_act_batch")
         .unwrap();
-    assert!(
-        batch_schema["inputSchema"]["properties"]["steps"]["items"]["properties"]
-            .get("chord")
-            .is_some()
-    );
-    assert!(
-        batch_schema["inputSchema"]["properties"]["steps"]["items"]["properties"]
-            .get("ref")
-            .is_some()
+    let step_props = &batch_schema["inputSchema"]["properties"]["steps"]["items"]["properties"];
+    assert!(step_props.get("chord").is_some());
+    assert!(step_props.get("ref").is_some());
+    assert_eq!(step_props["auto_focus"]["default"], false);
+    assert_eq!(batch_schema["inputSchema"]["properties"]["trace"]["default"], false);
+    assert_eq!(
+        batch_schema["inputSchema"]["properties"]["require_verify"]["default"],
+        false
     );
 
     // === GATE 1: State Transitions (A -> B -> A) & Zero Leftover Artifacts ===
@@ -233,89 +313,195 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     assert_eq!(bg_res["steps"][0]["op"], "click_node");
     assert_eq!(bg_res["steps"][0]["status"], "failed");
 
-    // 1h. Cross-window desktop_find v0.3 (scope='all_visible'): tìm được cửa sổ đang mở kể cả khi ở nền
-    let (err, wlist, _) = mcp.call_tool("window_manage", json!({ "action": "list" }));
-    assert!(!err);
-    let visible_win = wlist["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| {
-            !w["is_minimized"].as_bool().unwrap_or(true)
-                && !w["is_foreground"].as_bool().unwrap_or(false)
-                && w["title"].as_str().unwrap_or("").chars().count() >= 4
-        })
-        .or_else(|| {
-            wlist["windows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|w| !w["is_minimized"].as_bool().unwrap_or(true))
-        });
-    if let Some(target_w) = visible_win {
-        let title_str = target_w["title"].as_str().unwrap();
-        let query_slice: String = title_str.chars().take(18).collect();
+    // 1h. Fixture-based Cross-Window Find + Occlusion + Trace + RequireVerify (không dùng if let bỏ qua)
+    {
+        let mut fx1 = WindowFixture::spawn_notepad(&mut mcp);
+        let w1 = fx1.wait_window(&mut mcp);
+        let w1_hwnd_hex = w1["hwnd_hex"].as_str().unwrap().to_string();
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({
+                "action": "resize_move",
+                "target": w1_hwnd_hex,
+                "x": 140,
+                "y": 140,
+                "width": 440,
+                "height": 320
+            }),
+        );
+        assert!(!err);
+
+        // Chụp frame gắn expected_hwnd = fixture 1
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": w1_hwnd_hex }),
+        );
+        assert!(!err);
+        let (err, fx1_obs, _) = mcp.call_tool(
+            "desktop_observe",
+            json!({ "image_mode": "none", "uia_mode": "none" }),
+        );
+        assert!(!err);
+        let fx1_frame_id = fx1_obs["frame_id"].as_u64().unwrap();
+
+        // Spawn fixture 2 đè chính xác lên tọa độ fixture 1 để kiểm chứng WindowFromPoint occlusion
+        let mut fx2 = WindowFixture::spawn_notepad(&mut mcp);
+        let w2 = fx2.wait_window(&mut mcp);
+        let w2_hwnd_hex = w2["hwnd_hex"].as_str().unwrap().to_string();
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({
+                "action": "resize_move",
+                "target": w2_hwnd_hex,
+                "x": 140,
+                "y": 140,
+                "width": 440,
+                "height": 320
+            }),
+        );
+        assert!(!err);
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": w2_hwnd_hex }),
+        );
+        assert!(!err);
+
+        // Fixture 1 hiện đang ở nền: tìm fixture 1 bằng scope='window' và scope='all_visible' bắt buộc phải trúng
+        let (err, find_win, _) = mcp.call_tool(
+            "desktop_find",
+            json!({
+                "query": "Notepad",
+                "scope": "window",
+                "target_window": w1_hwnd_hex,
+                "use_ocr": false,
+                "highlight": false
+            }),
+        );
+        assert!(!err, "desktop_find(window) lỗi: {:?}", find_win);
+        assert!(find_win["count"].as_u64().unwrap() >= 1);
+        assert_eq!(find_win["scanned_windows"], 1);
+        assert_eq!(find_win["truncated"], false);
+        let first_w = &find_win["matches"][0];
+        assert_eq!(first_w["hwnd_hex"], w1_hwnd_hex);
+        assert!(first_w["pid"].as_u64().is_some());
+        assert!(first_w["monitor_index"].as_u64().is_some());
+        assert!(first_w["ref"].as_str().unwrap().starts_with("ref_"));
+
         let (err, find_all, _) = mcp.call_tool(
             "desktop_find",
             json!({
-                "query": query_slice,
+                "query": "Notepad",
                 "scope": "all_visible",
                 "use_ocr": false,
                 "highlight": false
             }),
         );
         assert!(!err, "desktop_find(all_visible) lỗi: {:?}", find_all);
-        assert!(
-            find_all["count"].as_u64().unwrap_or(0) >= 1,
-            "desktop_find(all_visible) phải tìm thấy cửa sổ '{}', resp={:?}",
-            title_str,
-            find_all
-        );
-        let first_m = &find_all["matches"][0];
-        assert!(first_m.get("hwnd").is_some());
-        assert!(first_m.get("window_title").is_some());
-        assert!(first_m.get("monitor_index").is_some());
-        assert!(
-            first_m["ref"]
-                .as_str()
-                .map(|r| r.starts_with("ref_"))
-                .unwrap_or(false)
-        );
-    }
+        assert!(find_all["count"].as_u64().unwrap() >= 1);
+        assert!(find_all["scanned_windows"].as_u64().unwrap() >= 1);
+        assert!(find_all["truncated"].is_boolean());
 
-    // 1i. Act -> Verify + Per-step report v0.3: xác nhận đúng verified=true vs verified=false
-    let (err, act_win, _) = mcp.call_tool("window_manage", json!({ "action": "active" }));
-    assert!(!err);
-    let active_title = act_win["active_window"]["title"].as_str().unwrap_or("");
-    if !active_title.is_empty() {
-        let prefix: String = active_title.chars().take(12).collect();
-        let (err, v_ok, _) = mcp.call_tool(
+        // Bấm vào tâm fixture 1 khi fixture 2 đang che phủ -> bắt buộc chặn occluded_by fixture 2
+        let (err, occ_res, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "frame_id": fx1_frame_id,
+                "fence_mode": "relaxed",
+                "highlight": false,
+                "steps": [{
+                    "op": "click_point",
+                    "x": 360,
+                    "y": 300,
+                    "check_occlusion": true
+                }]
+            }),
+        );
+        assert!(err, "Phải chặn click xuyên qua fixture 2 đang che! Resp: {:?}", occ_res);
+        assert_eq!(occ_res["status"], "occluded");
+        assert_eq!(occ_res["occluded_by"]["hwnd_hex"], w2_hwnd_hex);
+        assert!(occ_res["steps"].as_array().is_some());
+
+        // 1i. Compact batch (trace=false) phải ẩn cả steps[], logs[], error, interrupted_reason
+        let (err, v_compact, _) = mcp.call_tool(
             "desktop_act_batch",
             json!({
                 "verify": true,
+                "trace": false,
                 "highlight": false,
-                "expect": { "window_title_contains": prefix },
+                "expect": { "window_title_contains": "Notepad" },
                 "steps": [{ "op": "wait", "ms": 10 }]
             }),
         );
-        assert!(!err && v_ok["status"] == "completed");
-        assert_eq!(v_ok["verified"], true);
-        assert_eq!(v_ok["steps"][0]["index"], 0);
-        assert_eq!(v_ok["steps"][0]["op"], "wait");
-        assert_eq!(v_ok["steps"][0]["status"], "ok");
-    }
+        assert!(!err && v_compact["status"] == "completed");
+        assert_eq!(v_compact["verified"], true);
+        assert!(v_compact.get("steps").is_none(), "Mặc định trace=false phải ẩn steps[]");
+        assert!(v_compact.get("logs").is_none(), "Mặc định trace=false phải ẩn logs[]");
+        assert!(v_compact.get("error").is_none(), "Không serialize error: null khi thành công");
+        assert!(v_compact.get("interrupted_reason").is_none());
 
-    let (err, v_false, _) = mcp.call_tool(
-        "desktop_act_batch",
-        json!({
-            "verify": true,
-            "highlight": false,
-            "expect": { "window_title_contains": "__NON_EXISTENT_TITLE_VANTAGE_QA__" },
-            "steps": [{ "op": "wait", "ms": 10 }]
-        }),
-    );
-    assert!(!err && v_false["status"] == "completed");
-    assert_eq!(v_false["verified"], false);
+        let (err, v_trace, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "verify": true,
+                "trace": true,
+                "highlight": false,
+                "expect": { "window_title_contains": "Notepad" },
+                "steps": [{ "op": "wait", "ms": 10 }]
+            }),
+        );
+        assert!(!err && v_trace["status"] == "completed");
+        assert_eq!(v_trace["verified"], true);
+        assert_eq!(v_trace["steps"][0]["index"], 0);
+        assert_eq!(v_trace["steps"][0]["op"], "wait");
+        assert_eq!(v_trace["steps"][0]["status"], "ok");
+        assert!(v_trace["logs"].as_array().unwrap().len() == 1);
+        assert!(
+            serde_json::to_string(&v_compact).unwrap().len() * 2
+                < serde_json::to_string(&v_trace).unwrap().len()
+        );
+
+        // require_verify=false (mặc định): expect sai vẫn giữ status='completed', verified=false
+        let (err, v_soft, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "verify": true,
+                "require_verify": false,
+                "highlight": false,
+                "expect": { "window_title_contains": "__NON_EXISTENT_TITLE_VANTAGE_QA__" },
+                "steps": [{ "op": "wait", "ms": 10 }]
+            }),
+        );
+        assert!(!err && v_soft["status"] == "completed");
+        assert_eq!(v_soft["verified"], false);
+
+        // require_verify=true: expect sai phải báo lỗi status='verify_failed' + trả steps[] và logs[]
+        let (err, v_hard, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "verify": true,
+                "require_verify": true,
+                "highlight": false,
+                "expect": { "window_title_contains": "__NON_EXISTENT_TITLE_VANTAGE_QA__" },
+                "steps": [{ "op": "wait", "ms": 10 }]
+            }),
+        );
+        assert!(err && v_hard["status"] == "verify_failed");
+        assert_eq!(v_hard["verified"], false);
+        assert!(v_hard["steps"].as_array().is_some());
+        assert!(v_hard["logs"].as_array().is_some());
+
+        // require_verify=true KHÔNG truyền verify/expect trên bước không đổi UI -> KHÔNG được pass im lặng
+        let (err, v_no_evidence, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "require_verify": true,
+                "highlight": false,
+                "steps": [{ "op": "wait", "ms": 5 }]
+            }),
+        );
+        assert!(err && v_no_evidence["status"] == "verify_failed");
+        assert_eq!(v_no_evidence["verified"], false);
+    }
 
     // 1j. Clamp virtual_bounds v0.3: chặn click ra ngoài phạm vi mọi màn hình vật lý
     let (err, oob_res, _) = mcp.call_tool(
