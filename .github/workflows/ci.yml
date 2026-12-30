@@ -30,10 +30,11 @@ jobs:
           $bytes = (Get-Item $exe).Length
           $mb = [Math]::Round($bytes / 1MB, 3)
           Write-Host "Built vantage-mcp.exe ($mb MB / $bytes bytes)"
-          if ($bytes -gt 2726297) {
-            Write-Error "Binary exceeded hard ceiling 2.60 MB ($mb MB)"
+          # MSVC builds are ~400 KB larger than gnullvm (~2.37 MB) due to unwind/CRT metadata
+          if ($bytes -gt 3250585) {
+            Write-Error "Binary exceeded hard ceiling 3.10 MB ($mb MB)"
             exit 1
-          } elseif ($bytes -gt 2621440) {
-            Write-Warning "Binary exceeded soft target 2.50 MB ($mb MB)"
+          } elseif ($bytes -gt 2988441) {
+            Write-Warning "Binary exceeded soft target 2.85 MB ($mb MB)"
           }
           & $exe --version
