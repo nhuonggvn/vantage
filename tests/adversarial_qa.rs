@@ -186,7 +186,17 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     );
     assert!(err && dry_blk["status"] == "dry_run_blocked");
 
-    // 1f. Background Mode v0.2: từ chối lịch sự nếu điểm trống không có InvokePattern (không giật chuột)
+    // 1f. click_query 1-lượt với OWASP chặn ngay trong dry_run
+    let (err, cq_blk, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "dry_run": true,
+            "steps": [{ "op": "click_query", "query": "Xóa vĩnh viễn dữ liệu" }]
+        }),
+    );
+    assert!(err && cq_blk["status"] == "dry_run_blocked");
+
+    // 1g. Background Mode v0.2: từ chối lịch sự nếu điểm trống không có InvokePattern (không giật chuột)
     let (err, bg_res, _) = mcp.call_tool(
         "desktop_act_batch",
         json!({

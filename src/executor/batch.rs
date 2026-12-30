@@ -7,6 +7,7 @@ use crate::executor::wait::{WaitCondition, wait_for_condition};
 use crate::geometry::{DisplayTopology, Rect};
 use crate::os::{clipboard, window};
 use crate::overlay::{OverlayHandle, OverlayShape};
+use crate::perception::find_hybrid;
 use crate::perception::uia::{UiNode, UiaWorker};
 use crate::safety::guard::{RiskLevel, assess_ui_target, is_confirmed};
 use crate::safety::watchdog;
@@ -47,6 +48,20 @@ pub enum BatchStep {
         count: u8,
         #[serde(default)]
         prefer_invoke: bool,
+    },
+    /// Tìm phần tử bằng UIA + WinRT OCR rồi bấm ngay trong 1 lượt MCP duy nhất (giảm 50% độ trễ)
+    ClickQuery {
+        query: String,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default = "default_true")]
+        use_ocr: bool,
+        #[serde(default)]
+        monitor_index: Option<usize>,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_one")]
+        count: u8,
     },
     /// Điền chữ trực tiếp vào ô nhập liệu qua UIA ValuePattern (không giật chuột ở chế độ background)
     SetNodeValue {
@@ -113,6 +128,9 @@ pub enum BatchStep {
 fn default_one() -> u8 {
     1
 }
+fn default_true() -> bool {
+    true
+}
 fn default_drag_steps() -> u32 {
     14
 }
@@ -133,6 +151,7 @@ pub struct BatchOptions<'a> {
     pub highlight: bool,
     pub dry_run: bool,
     pub background: bool,
+    pub abort_on_mouse_move: bool,
     pub confirm_token: Option<&'a str>,
 }
 
@@ -166,6 +185,7 @@ fn preview_dry_run(
     steps: &[BatchStep],
     topo: &DisplayTopology,
     cached_nodes: &[UiNode],
+    uia: &UiaWorker,
     overlay: &OverlayHandle,
     opts: &BatchOptions<'_>,
 ) -> BatchReport {
@@ -245,6 +265,66 @@ fn preview_dry_run(
                     "[dry-run] click_node(#{} '{}' @ {},{})",
                     node_id, node.name, cx, cy
                 ));
+            }
+            BatchStep::ClickQuery {
+                query,
+                role,
+                use_ocr,
+                monitor_index,
+                ..
+            } => {
+                let verdict = assess_ui_target(query);
+                if verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
+                    return BatchReport {
+                        status: "dry_run_blocked".to_string(),
+                        completed_steps: idx,
+                        total_steps: steps.len(),
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        error: verdict.reason,
+                        interrupted_reason: None,
+                        logs,
+                    };
+                }
+                let bounds = topo
+                    .monitor_by_index(*monitor_index)
+                    .map(|m| m.bounds)
+                    .unwrap_or(topo.virtual_bounds);
+                let active_hwnd = window::get_active_window().map(|w| w.hwnd);
+                match find_hybrid(uia, cached_nodes, active_hwnd, bounds, query, role.as_deref(), *use_ocr) {
+                    Ok((matches, _)) if !matches.is_empty() => {
+                        let top = &matches[0];
+                        shapes.push(OverlayShape::Box {
+                            bounds: top.bounds,
+                            color: amber.clone(),
+                        });
+                        logs.push(format!(
+                            "[dry-run] click_query('{}' -> {} '{}' @ {:?})",
+                            query, top.source, top.text, top.center
+                        ));
+                    }
+                    Ok(_) => {
+                        return BatchReport {
+                            status: "dry_run_failed".to_string(),
+                            completed_steps: idx,
+                            total_steps: steps.len(),
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            error: Some(format!("Không tìm thấy mục tiêu khớp '{}'", query)),
+                            interrupted_reason: None,
+                            logs,
+                        };
+                    }
+                    Err(e) => {
+                        return BatchReport {
+                            status: "dry_run_failed".to_string(),
+                            completed_steps: idx,
+                            total_steps: steps.len(),
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            error: Some(e),
+                            interrupted_reason: None,
+                            logs,
+                        };
+                    }
+                }
             }
             BatchStep::SetNodeValue { node_id, text, .. } => {
                 let Some(node) = cached_nodes.iter().find(|n| n.id == *node_id) else {
@@ -402,11 +482,11 @@ pub fn execute_batch(
     }
 
     if opts.dry_run {
-        return preview_dry_run(steps, topo, cached_nodes, overlay, opts);
+        return preview_dry_run(steps, topo, cached_nodes, uia, overlay, opts);
     }
 
-    // Kiểm tra xem người dùng đã bấm Double-Esc khóa khẩn cấp trước đó chưa
-    if let Some(reason) = watchdog::check_interrupted() {
+    // Chuẩn Skydive: chỉ chặn bắt đầu batch mới khi người dùng đã bấm Double-Esc khóa cứng
+    if let Some(reason) = watchdog::check_session_killed() {
         return BatchReport {
             status: "blocked_by_kill_switch".to_string(),
             completed_steps: 0,
@@ -426,7 +506,7 @@ pub fn execute_batch(
     let mut completed = 0usize;
     let mut current_expected_hwnd = fence.and_then(|f| f.expected_hwnd);
 
-    watchdog::begin_batch_guard();
+    watchdog::begin_batch_guard(opts.abort_on_mouse_move);
 
     for (idx, step) in steps.iter().enumerate() {
         // Kiểm tra ngắt tức thì từ Double-Esc hoặc người dùng chạm chuột/phím
@@ -565,6 +645,65 @@ pub fn execute_batch(
                         "Không tìm thấy node_id={} trong snapshot hiện tại. Hãy gọi desktop_observe hoặc desktop_find.",
                         node_id
                     ))
+                }
+            }
+            BatchStep::ClickQuery {
+                query,
+                role,
+                use_ocr,
+                monitor_index,
+                button,
+                count,
+            } => {
+                let q_verdict = assess_ui_target(query);
+                if q_verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
+                    Err(q_verdict
+                        .reason
+                        .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
+                } else {
+                    let bounds = topo
+                        .monitor_by_index(*monitor_index)
+                        .map(|m| m.bounds)
+                        .unwrap_or(topo.virtual_bounds);
+                    let active_hwnd = window::get_active_window().map(|w| w.hwnd);
+                    // Quét mới trực tiếp trên cửa sổ active để luôn trúng phần tử sau các bước trước đó
+                    match find_hybrid(uia, &[], active_hwnd, bounds, query, role.as_deref(), *use_ocr) {
+                        Ok((matches, _)) if !matches.is_empty() => {
+                            let top = &matches[0];
+                            let t_verdict = assess_ui_target(&top.text);
+                            if t_verdict.level != RiskLevel::Safe && !is_confirmed(opts.confirm_token) {
+                                Err(t_verdict
+                                    .reason
+                                    .unwrap_or_else(|| "Bị chặn bởi OWASP LLM06".to_string()))
+                            } else {
+                                let [cx, cy] = top.center;
+                                if opts.highlight {
+                                    overlay.flash_box(canvas, top.bounds);
+                                }
+                                if opts.background {
+                                    match uia.try_invoke_at_point(cx, cy) {
+                                        Ok(true) => Ok(format!(
+                                            "bg_click_query('{}' -> {} '{}' @ {},{})",
+                                            query, top.source, top.text, cx, cy
+                                        )),
+                                        _ => Err(format!(
+                                            "Chế độ background: '{}' không hỗ trợ UIA InvokePattern",
+                                            top.text
+                                        )),
+                                    }
+                                } else {
+                                    click_physical(topo, cx, cy, *button, *count).map(|_| {
+                                        format!(
+                                            "click_query('{}' -> {} '{}' @ {},{})",
+                                            query, top.source, top.text, cx, cy
+                                        )
+                                    })
+                                }
+                            }
+                        }
+                        Ok(_) => Err(format!("click_query không tìm thấy mục tiêu khớp '{}'", query)),
+                        Err(e) => Err(e),
+                    }
                 }
             }
             BatchStep::SetNodeValue {

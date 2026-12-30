@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const SERVER_INSTRUCTIONS: &str = "Vantage MCP v0.2: Windows-native hybrid GUI & OS control server. \
-desktop_observe defaults to compact=true (3-4x fewer tokens, pipe-delimited UIA lines `#id|role|label|x,y,wxh`) and redact_passwords=true (blacks out password fields before OCR/image). \
-Use desktop_find for ~56-token UIA+OCR lookups, desktop_act_batch(dry_run=true) to preview amber overlays safely, and background=true for pointer-free UIA Invoke/ValuePattern control.";
+const SERVER_INSTRUCTIONS: &str = "Vantage MCP v0.2.1: Windows-native hybrid GUI & OS control server. \
+Use desktop_act_batch with op='click_query' to locate (UIA+OCR) and click in a SINGLE MCP turn for minimum latency. \
+desktop_observe defaults to compact=true (3-4x fewer tokens) and redact_passwords=true. \
+Skydive-style safety: only Double-Esc locks the session (software/IME injected keys are filtered cleanly).";
 
 pub async fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new();

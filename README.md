@@ -180,7 +180,7 @@ Clipboard I/O  : OK
 | :-: | :--- | :--- |
 | 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
 | 2 | `desktop_find` | Hybrid **UIA + WinRT OCR** locator (diacritic-folded + Levenshtein fuzzy match) returning exact physical coordinates in `~56 tokens` with zero image upload. |
-| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `dry_run`, and `background` mode. |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, `dry_run`, and `background` mode. Use `click_query` to find + click in a single MCP turn. |
 | 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
 | 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
 | 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, `pixel_settled`). |
@@ -336,7 +336,7 @@ cargo test --all-targets
 ## Roadmap
 
 - [x] **v0.1** — Pure-Rust MCP server, Per-Monitor V2 Mixed-DPI, BFS 16-level UIA Diff, WinRT OCR, 25-step Batch, OWASP LLM06, Double-Esc Watchdog
-- [x] **v0.2** — Compact Schema (`-99.4%` diff tokens), Password Pixel Redaction, Dry-Run Amber Overlay, Background UIA `InvokePattern` / `ValuePattern`, 1-line SHA-256 Installer
+- [x] **v0.2.1** — Single-turn `click_query` (2x faster end-to-end), `LLKHF_INJECTED`/`LLMHF_INJECTED` IME filter (fixes Vietnamese IME false interrupts), Skydive-style Double-Esc default session lock
 - [ ] **v0.3** — Zero-copy DXGI / Windows Graphics Capture (WGC), live WebSocket/WebRTC streaming mode for real-time voice companions, winget package &amp; signed MSI installer
 
 ---

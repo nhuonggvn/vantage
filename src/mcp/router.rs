@@ -386,6 +386,10 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
     let highlight = args.get("highlight").and_then(|v| v.as_bool()).unwrap_or(true);
     let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
     let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+    let abort_on_mouse_move = args
+        .get("abort_on_mouse_move")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let return_image = args.get("return_image").and_then(|v| v.as_bool()).unwrap_or(false);
     let monitor_index = args.get("monitor_index").and_then(|v| v.as_u64()).map(|v| v as usize);
     let confirm_token = args.get("confirm_token").and_then(|v| v.as_str());
@@ -429,6 +433,7 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         highlight,
         dry_run,
         background,
+        abort_on_mouse_move,
         confirm_token,
     };
 

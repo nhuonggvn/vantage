@@ -58,13 +58,14 @@ pub fn list_tools_payload() -> Value {
                             "minItems": 1,
                             "maxItems": 25,
                             "items": { "type": "object" },
-                            "description": "Mảng bước hành động, mỗi phần tử có khóa `op`: click_point | click_node | set_node_value | move | drag | scroll | type_text | press_key | clipboard_paste | focus_window | wait | wait_for."
+                            "description": "Mảng bước hành động, mỗi phần tử có khóa `op`: click_query | click_point | click_node | set_node_value | move | drag | scroll | type_text | press_key | clipboard_paste | focus_window | wait | wait_for. Dùng `click_query` để tìm UIA/OCR và bấm trong đúng 1 lượt MCP."
                         },
                         "frame_id": { "type": "integer", "description": "frame_id gần nhất từ desktop_observe để kiểm tra DisplayFrameFence." },
                         "fence_mode": { "type": "string", "enum": ["relaxed", "strict"], "default": "relaxed", "description": "strict: chặn ngay nếu cửa sổ foreground đổi; relaxed: cho phép UI thay đổi trong lúc gõ/dán/bôi bảng." },
                         "highlight": { "type": "boolean", "default": true, "description": "Nháy khung highlight mục tiêu trên Win32 Overlay trước khi bấm." },
                         "dry_run": { "type": "boolean", "default": false, "description": "Chỉ kiểm tra OWASP và vẽ trước lộ trình màu hổ phách trên Overlay, không gửi input thật." },
                         "background": { "type": "boolean", "default": false, "description": "Chế độ nền: chỉ dùng UIA InvokePattern / ValuePattern để tương tác mà không giật con trỏ chuột của người dùng." },
+                        "abort_on_mouse_move": { "type": "boolean", "default": false, "description": "Mặc định false (chuẩn Skydive chỉ bấm Double-Esc mới ngắt/khóa); đặt true nếu muốn di chuột/gõ phím cũng tạm dừng batch." },
                         "return_image": { "type": "boolean", "default": false, "description": "Chụp ảnh xác nhận ngay sau khi hoàn tất chuỗi bước." },
                         "monitor_index": { "type": "integer", "minimum": 0 },
                         "confirm_token": { "type": "string", "description": "Truyền \"ALLOW_RISKY\" chỉ khi người dùng đã xác nhận thao tác có rủi ro OWASP LLM06." }
