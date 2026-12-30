@@ -27,8 +27,9 @@
   <a href="#quickstart-windows-10--11"><b>Quickstart</b></a> ·
   <a href="#benchmarks--comparison"><b>Benchmarks</b></a> ·
   <a href="#11-mcp-tools"><b>11 Tools</b></a> ·
-  <a href="#safety--privacy-first"><b>Security</b></a> ·
-  <a href="#roadmap"><b>Roadmap</b></a>
+  <a href="#what-leaves-your-computer"><b>Privacy &amp; Safety</b></a> ·
+  <a href="#how-we-test"><b>Testing</b></a> ·
+  <a href="#faq"><b>FAQ</b></a>
 </p>
 
 <p align="center">
@@ -106,9 +107,29 @@
 irm https://raw.githubusercontent.com/nhuonggvn/vantage/main/install.ps1 | iex
 ```
 
-Or download `vantage-mcp-windows-x64.exe` directly from the [Latest Release](https://github.com/nhuonggvn/vantage/releases/latest).
+> **Windows SmartScreen note:** Release binaries are currently unsigned (just like other early open-source desktop tools). Every release ships with `SHA256SUMS.txt` built directly from this repo. If Windows SmartScreen prompts on a manual download, verify the checksum below, then click **More info → Run anyway**.
 
-### 2. Plug Into Your MCP Host
+### 2. Install with an AI Agent
+
+Already using **Antigravity, Claude Code, Cursor, or Windsurf**? Paste this prompt and let your agent install and wire `vantage` for you:
+
+```text
+Install vantage MCP from https://github.com/nhuonggvn/vantage:
+1. Run `irm https://raw.githubusercontent.com/nhuonggvn/vantage/main/install.ps1 | iex` (verifies SHA-256 automatically).
+2. Run `vantage-mcp.exe self-check` and confirm `"ready": true`.
+3. Register `"vantage"` in my MCP config pointing to `%LOCALAPPDATA%\Programs\vantage\vantage-mcp.exe` with args `["serve"]`.
+```
+
+### 3. Check a Download Manually
+
+If you download `vantage-mcp-windows-x64.exe` and `SHA256SUMS.txt` from [Releases](https://github.com/nhuonggvn/vantage/releases/latest), confirm the hashes match before running:
+
+```powershell
+(Get-FileHash .\vantage-mcp-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+Get-Content .\SHA256SUMS.txt
+```
+
+### 4. Plug Into Your MCP Host
 
 <details open>
 <summary><b>Antigravity / Claude Desktop / Cursor / Windsurf (<code>mcp_config.json</code>)</b></summary>
@@ -208,13 +229,21 @@ Clipboard I/O  : OK
 
 ---
 
-## Safety & Privacy First
+## What Leaves Your Computer
 
-See [SECURITY.md](SECURITY.md) for the full threat model:
-- **Zero telemetry, zero outbound network calls** — everything runs locally in native Win32/WinRT.
-- **Double-Esc Kill Switch (`< 50 ms`) &amp; Physical Input Takeover** — human input always overrides an active batch.
-- **Password Redaction** — masks credential fields at the RGBA pixel buffer level before OCR or image encoding.
-- **OWASP LLM06 Guardrails** — blocks `format`, `diskpart`, `bcdedit`, `-EncodedCommand`, `iex`, and path-traversal writes/deletes targeting `System32` / `SysWOW64` / `Program Files`.
+**`vantage-mcp.exe` makes zero outbound network connections.** It is a pure local stdio MCP server — it only responds to the AI host running on your machine.
+
+| Data Category | Stays 100% Local on Your PC | Returned to Your Chosen MCP Host |
+| :--- | :---: | :---: |
+| **Raw GDI screen buffers &amp; WinRT OCR processing** | Yes | Never (unless `image_mode` is explicitly `"roi"` or `"full"`) |
+| **Password fields (`IsPassword` / credential boxes)** | Blacked out (`#000000`) in RAM | Never — pixels are overwritten before OCR or JPEG/PNG encoding |
+| **UIA Accessibility Tree** | Scanned &amp; diffed locally | Compact diff lines only (`~51 tokens` on unchanged/minor-change turns) |
+| **Outbound telemetry / crash reports / cloud calls** | **0 bytes** | **0 bytes** |
+
+### Runtime Guardrails ([SECURITY.md](SECURITY.md))
+- **Double-Esc Kill Switch (`< 50 ms`) &amp; Physical Input Takeover:** Moving your mouse or tapping `Esc` twice during an active batch immediately halts execution and locks further batches until `safety_control(action="reset")`.
+- **Dry-Run Preview (`dry_run=true`):** Validates `DisplayFrameFence` + OWASP rules and paints amber preview boxes on the Win32 overlay without sending any input.
+- **OWASP LLM06 Guardrails:** Hard-blocks destructive commands (`format`, `diskpart`, `bcdedit`, `-EncodedCommand`, `iex`) and path-traversal writes/deletes targeting `System32` / `SysWOW64` / `Program Files`; requires `confirm_token="ALLOW_RISKY"` for irreversible operations.
 
 ---
 
@@ -231,17 +260,75 @@ flowchart LR
 
 ---
 
-## Build from Source & Adversarial QA Suite
+## How We Test
 
-Requires Rust `1.89+` on Windows 10/11:
+Every release must pass strict zero-warning compilation (`RUSTFLAGS="-D warnings"`) plus both unit tests and a live **5-Gate Adversarial QA Integration Suite** ([tests/adversarial_qa.rs](tests/adversarial_qa.rs)) executed against the real `vantage-mcp.exe` binary over JSON-RPC stdio:
+
+1. **Gate 1 — State Transitions (`A → B → A`):** Full Unicode/TSV clipboard round-trip &amp; restore, Overlay draw → clear (zero ghosting), Watchdog lock → reset, Compact UIA `full → diff` (`monitors` auto-omitted).
+2. **Gate 2 — Multi-Monitor Mixed-DPI:** Live captures across every attached monitor (including negative secondary coordinates) + pixel-exact ROI PNG crops.
+3. **Gate 3 — Failure Injection &amp; OWASP Bypass:** Malformed JSON (`-32700` recovery), unknown methods/tools, out-of-bounds `monitor_index`/`roi`, 0-step &amp; 26-step batches, stale `frame_id` strict fence, obfuscated shell aliases (`-EncodedCommand`, `iex`, `rm -r`), and `..\\System32` path traversal.
+4. **Gate 4 — Multi-Step Real Lifecycle:** End-to-end file `write → read → blocked delete → confirmed delete → verify gone`, `dry_run` preview &amp; OWASP dry-run block, and pointer-free `background` mode.
+5. **Gate 5 — Memory Leak Stress Guard:** 12 consecutive full-screen captures + overlay renders verifying live process RAM stays tightly bounded.
 
 ```powershell
-# Strict warning check + 8 unit tests + 5-gate live Adversarial QA integration suite
+# Run full strict test suite (8 unit tests + 5-gate live Adversarial QA)
 $env:RUSTFLAGS = "-D warnings"
 cargo test --all-targets
 
-# Optimized single-file release build (~2.20 MB, LTO fat, stripped)
+# Build optimized single-file release binary (~2.20 MB, LTO fat, stripped)
 cargo build --release
+```
+
+---
+
+## FAQ
+
+<details>
+<summary><b>How is vantage different from OpenAI Skydive and Freefall?</b></summary>
+
+- **OpenAI Skydive** is closed inside the ChatGPT desktop app and streams continuous 5 FPS video (~60k–150k tokens/min).
+- **Freefall** is an open-source standalone voice+screen app focused primarily on macOS (Windows is in preview).
+- **`vantage`** is a **Windows-first, pure-Rust MCP server** (`2.2 MB`, `13.1 MB RAM`) so *any* AI agent you already use (Antigravity, Claude, Cursor, Windsurf) gets fast, low-token (`-99.4%` UIA diff) GUI + native Windows OS control.
+
+</details>
+
+<details>
+<summary><b>Does it work on dual monitors with different DPI scaling (e.g., 2K 125% + vertical 1080p 100%)?</b></summary>
+
+Yes. `vantage` enables `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` at process start and maps physical coordinates into Win32 `MOUSEEVENTF_VIRTUALDESK` space, handling negative secondary monitor origins (e.g., `(-1080, -57)`) without cursor drift.
+
+</details>
+
+<details>
+<summary><b>How do I immediately stop vantage if an agent makes a mistake?</b></summary>
+
+Press **`Esc` twice within 800 ms** (Double-Esc Kill Switch) or simply **move your mouse / press a key**. Low-level Win32 hooks interrupt the running batch in `< 50 ms` and lock further batches until reset.
+
+</details>
+
+<details>
+<summary><b>Can vantage interact with elevated (Run as Administrator) windows?</b></summary>
+
+Windows UIPI blocks non-elevated `SendInput` to elevated windows. If you need to control an Administrator window, launch your MCP host (or `vantage-mcp.exe`) with matching privilege — otherwise `vantage` returns a clear diagnostic error instead of silently failing.
+
+</details>
+
+<details>
+<summary><b>Why doesn't vantage capture its own cyan/amber overlay boxes?</b></summary>
+
+The Win32 click-through overlay sets `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so screenshots and OCR never see `vantage`'s own highlight annotations.
+
+</details>
+
+---
+
+## Contributing
+
+Issues and PRs focused on Windows performance, DXGI/WGC capture, accessibility edge cases, and adversarial QA tests are very welcome! Before opening a PR, please verify:
+
+```powershell
+$env:RUSTFLAGS = "-D warnings"
+cargo test --all-targets
 ```
 
 ---
