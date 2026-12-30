@@ -3,10 +3,10 @@ use crate::capture::capture_rect;
 use crate::executor::batch::{
     BatchOptions, BatchStep, FenceMode, FrameFence, VerifyExpect, execute_batch,
 };
-use crate::executor::wait::{WaitCondition, wait_for_condition};
+use crate::executor::wait::{WaitCondition, WaitOptions, wait_for_condition_ext};
 use crate::geometry::{Rect, enumerate_topology};
 use crate::os::{clipboard, sys_ops, window};
-use crate::overlay::{OverlayHandle, OverlayShape};
+use crate::overlay::{OverlayHandle, OverlayShape, PillHandle, PillMode};
 use crate::perception::ocr::recognize_frame;
 use crate::perception::uia::{UiNode, UiaWorker, compute_tree_diff};
 use crate::perception::{FindScope, find_scoped};
@@ -26,18 +26,21 @@ struct SessionSnapshot {
 pub struct AppState {
     uia: UiaWorker,
     overlay: OverlayHandle,
+    pill: PillHandle,
     snapshot: Mutex<SessionSnapshot>,
 }
 
 impl AppState {
-    pub fn new() -> Arc<Self> {
+    pub fn new(status_pill: bool) -> Arc<Self> {
         watchdog::start_watchdog();
         let uia = UiaWorker::spawn();
         let overlay = OverlayHandle::spawn();
+        let pill = PillHandle::new(status_pill);
         let topo = enumerate_topology();
         Arc::new(Self {
             uia,
             overlay,
+            pill,
             snapshot: Mutex::new(SessionSnapshot {
                 frame_id: 0,
                 hwnd: None,
@@ -82,7 +85,7 @@ pub async fn dispatch_tool(state: Arc<AppState>, name: &str, args: Value) -> Val
                 "clipboard_io" => handle_clipboard(args),
                 "desktop_wait_for" => handle_wait_for(state, args),
                 "overlay_draw" => handle_overlay_draw(state, args),
-                "safety_control" => handle_safety_control(args),
+                "safety_control" => handle_safety_control(state, args),
                 "sys_process" => handle_sys_process(args),
                 "sys_fs" => handle_sys_fs(args),
                 unknown => text_result(json!({ "error": format!("Tool không tồn tại: {}", unknown) }), true),
@@ -403,6 +406,10 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         .get("require_verify")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let auto_settle = args
+        .get("auto_settle")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let trace = args.get("trace").and_then(|v| v.as_bool()).unwrap_or(false);
     let expect: Option<VerifyExpect> = args
         .get("expect")
@@ -453,10 +460,23 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         abort_on_mouse_move,
         verify,
         require_verify,
+        auto_settle,
         trace,
         expect,
         confirm_token,
     };
+
+    // Hiển thị Floating Status Pill trên màn hình đang thao tác nếu người dùng bật opt-in (--status-pill)
+    if let Some(mon) = topo.monitor_by_index(monitor_index) {
+        let mode = if watchdog::check_session_killed().is_some() {
+            PillMode::Locked
+        } else if dry_run {
+            PillMode::DryRun
+        } else {
+            PillMode::Acting
+        };
+        state.pill.show(mon.bounds, mon.scale_factor, mode);
+    }
 
     let report = execute_batch(
         &steps,
@@ -467,6 +487,14 @@ fn handle_act_batch(state: Arc<AppState>, args: Value) -> Value {
         fence.as_ref(),
         &opts,
     );
+
+    if report.status == "interrupted" || report.status == "blocked_by_kill_switch" {
+        if let Some(mon) = topo.monitor_by_index(monitor_index) {
+            state.pill.show(mon.bounds, mon.scale_factor, PillMode::Locked);
+        }
+    } else {
+        state.pill.hide_after(280);
+    }
 
     let is_err = !matches!(report.status.as_str(), "completed" | "dry_run_preview");
     let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
@@ -575,6 +603,11 @@ fn handle_wait_for(state: Arc<AppState>, args: Value) -> Value {
     let target = args.get("target").and_then(|v| v.as_str());
     let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(4000);
     let poll_ms = args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(100);
+    let quiet_ms = args.get("quiet_ms").and_then(|v| v.as_u64());
+    let stable_ticks = args
+        .get("stable_ticks")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
     let monitor_index = args.get("monitor_index").and_then(|v| v.as_u64()).map(|v| v as usize);
 
     let topo = enumerate_topology();
@@ -583,7 +616,19 @@ fn handle_wait_for(state: Arc<AppState>, args: Value) -> Value {
         .map(|m| m.bounds)
         .unwrap_or(topo.virtual_bounds);
 
-    let out = wait_for_condition(&state.uia, cond, target, bounds, timeout_ms, poll_ms);
+    let out = wait_for_condition_ext(
+        &state.uia,
+        cond,
+        target,
+        bounds,
+        WaitOptions {
+            timeout_ms,
+            poll_ms,
+            quiet_ms,
+            stable_ticks,
+            target_hwnd: None,
+        },
+    );
     let ok = out.satisfied;
     text_result(serde_json::to_value(&out).unwrap_or_else(|_| json!({})), !ok)
 }
@@ -605,12 +650,13 @@ fn handle_overlay_draw(state: Arc<AppState>, args: Value) -> Value {
     text_result(json!({ "drawn": count, "ttl_ms": ttl_ms }), false)
 }
 
-fn handle_safety_control(args: Value) -> Value {
+fn handle_safety_control(state: Arc<AppState>, args: Value) -> Value {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
     match action {
         "status" => text_result(json!({ "watchdog": watchdog::status() }), false),
         "reset" => {
             watchdog::reset_interrupts();
+            state.pill.hide_now();
             text_result(json!({ "reset": true, "watchdog": watchdog::status() }), false)
         }
         other => text_result(json!({ "error": format!("action không hợp lệ: {}", other) }), true),

@@ -15,12 +15,11 @@ use windows_sys::Win32::{
         QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER,
-        GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER, WM_CLOSE, WS_CAPTION,
-        WS_POPUP, WindowFromPoint,
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_STYLE,
+        GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, SWP_NOZORDER, WM_CLOSE, WS_CAPTION, WS_POPUP, WindowFromPoint,
     },
 };
 
@@ -313,7 +312,11 @@ pub fn focus_window(hwnd_val: isize) -> Result<WindowInfo, String> {
         return Err("HWND không hợp lệ".to_string());
     }
     let attempt_focus = || unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut target_pid: u32 = 0;
+        let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid);
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         } else {
@@ -327,7 +330,6 @@ pub fn focus_window(hwnd_val: isize) -> Result<WindowInfo, String> {
         } else {
             0
         };
-        let target_tid = GetWindowThreadProcessId(hwnd, null_mut());
 
         // Gắn tạm luồng input để vượt cơ chế chặn SetForegroundWindow của Windows
         let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;

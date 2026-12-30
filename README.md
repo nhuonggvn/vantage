@@ -9,7 +9,7 @@
 <h3 align="center">The Windows-first, pure-Rust MCP alternative to OpenAI Skydive &amp; Freefall.</h3>
 
 <p align="center">
-  One <code>2.2 MB</code> native binary · <code>13.1 MB</code> live RAM · <b>99.4% UI token compression</b> · Sub-pixel multi-monitor accuracy.<br/>
+  One <code>~2.4 MB</code> native binary (<code>gnullvm</code> release / <code>~2.8 MB</code> MSVC) · <code>~13 MB</code> idle RAM (<code>~37 MB</code> peak) · <b>99.4% UI token compression</b> · Sub-pixel multi-monitor accuracy.<br/>
   Built from day one for Windows 10 &amp; 11 so Antigravity, Claude, Cursor, and Windsurf can control your desktop at native speed.
 </p>
 
@@ -19,8 +19,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/binary-2.20%20MB-10b981" alt="2.20 MB">
-  <img src="https://img.shields.io/badge/RAM-13.1%20MB-10b981" alt="13.1 MB RAM">
+  <img src="https://img.shields.io/badge/binary-~2.4%20MB-10b981" alt="~2.4 MB gnullvm">
+  <img src="https://img.shields.io/badge/RAM-13%20MB%20idle-10b981" alt="13 MB idle RAM">
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@
 - **Freefall** is great on macOS, but its Windows support is still a multi-process preview.
 - **`windows-mcp`** requires a heavy Python runtime (`80–150 MB RAM`), dumps full UIA trees every turn, and struggles with mixed-DPI multi-monitor setups.
 
-**`vantage`** brings the best ideas from all of them into a **single 2.2 MB Rust MCP server** engineered specifically for Windows:
+**`vantage`** brings the best ideas from all of them into a **single ~2.4 MB Rust MCP server** (`~2.8 MB` when compiled with MSVC) engineered specifically for Windows:
 
 <table>
   <tr>
@@ -85,9 +85,9 @@
   <img src="assets/vantage-benchmark.svg" alt="vantage real-world benchmark chart" width="880">
 </p>
 
-| Capability | **vantage v0.3** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
+| Capability | **vantage v0.4** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Footprint** | **1 `.exe` (`2.20 MB`), `13.1 MB RAM`** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
+| **Footprint** | **1 `.exe` (`~2.4 MB` gnullvm / `~2.8 MB` MSVC), `~13 MB` idle RAM (`~37 MB` peak)** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
 | **Windows Native Readiness** | **Windows-first (Production)** | Windows 10/11 | macOS-first *(Win preview)* | Windows |
 | **Token Cost / 1-min Task** | **`~2.5k – 4.5k tokens`** *(15x–35x lower)* | `~60k – 150k tokens` | Stream-gated | `~15k – 25k tokens` |
 | **2K Screen Capture / Local OCR** | **`36 ms`** / **`112 ms`** (WinRT) | 5 FPS live video | Frame-gated | ~250–400 ms |
@@ -180,10 +180,10 @@ Clipboard I/O  : OK
 | :-: | :--- | :--- |
 | 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
 | 2 | `desktop_find` | Cross-window hybrid **UIA + WinRT OCR** locator (`scope=active \| window \| all_visible`, `1.5s` total budget, `DWMWA_CLOAKED` filter, IoU+containment dedupe) returning pid+hwnd stable `ref`, `hwnd`, `monitor_index`, `scanned_windows`, `truncated`, and exact physical coordinates in `~56 tokens`. |
-| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, modal-safe `WindowFromPoint` hit-test, **Act → Verify** (`verify`/`expect`/`require_verify`), truly compact default output (omits `steps[]`/`logs[]` unless `trace=true` or error), stable `ref` auto-rescan, ambiguity guard, `dry_run`, and `background` mode. |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `read_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, modal-safe `WindowFromPoint` hit-test, **6 Background UIA patterns** (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Scroll`, `RangeValue` + `Text` via `read_node`), **Act → Verify** (`verify`/`expect`/`require_verify`), `auto_settle`, truly compact default output (`trace=true` for `steps[]`/`logs[]`), and `dry_run`. |
 | 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
 | 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
-| 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `uia_text`, `ocr_text`, `pixel_changed`, `pixel_settled`). |
+| 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `window_active`, `window_exists`, `uia_text`, `uia_gone`, `uia_stable`, `ocr_text`, `pixel_changed`, `pixel_settled` with `quiet_ms`/`stable_ticks`). |
 | 7 | `overlay_draw` | Draws/clears boxes, circles, and crosshairs on a tight-bounded Win32 click-through overlay excluded from capture (`WDA_EXCLUDEFROMCAPTURE`). |
 | 8 | `safety_control` | Inspects or resets the **Double-Esc Kill Switch** &amp; **Physical Mouse Takeover** watchdog state. |
 | 9 | `sys_process` | Lists Windows processes with live WorkingSet RAM (MB) or terminates a PID (OWASP LLM06 gated). |
@@ -271,13 +271,18 @@ Every release must pass strict zero-warning compilation (`RUSTFLAGS="-D warnings
 5. **Gate 5 — Memory Leak Stress Guard:** 12 consecutive full-screen captures + overlay renders verifying live process RAM stays tightly bounded.
 
 ```powershell
-# Run full strict test suite (11 unit tests + 5-gate live Adversarial QA)
+# Run full strict test suite on an interactive Windows desktop (unit tests + 5-gate live Adversarial QA)
 $env:RUSTFLAGS = "-D warnings"
-cargo test --all-targets
+cargo test --release --all-targets
 
-# Build optimized single-file release binary (~2.20 MB, LTO fat, stripped)
+# Run standalone hostile QA audit script against the built/installed binary
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\qa_hostile.ps1
+
+# Build optimized single-file release binary (~2.4 MB gnullvm / ~2.8 MB MSVC, LTO fat, stripped)
 cargo build --release
 ```
+
+> **CI vs. Local Live QA:** GitHub Actions (`windows-latest` headless) runs release unit tests, compiles the `adversarial_qa` suite with `-D warnings`, and checks the MSVC binary size ceiling. Full live 5-gate GUI QA (`cargo test --release --all-targets` and `scripts/qa_hostile.ps1`) runs locally on an interactive Windows desktop session before every release.
 
 ---
 
@@ -337,8 +342,9 @@ cargo test --all-targets
 
 - [x] **v0.1** — Pure-Rust MCP server, Per-Monitor V2 Mixed-DPI, BFS 16-level UIA Diff, WinRT OCR, 25-step Batch, OWASP LLM06, Double-Esc Watchdog
 - [x] **v0.2.1** — Single-turn `click_query` (2x faster end-to-end), `LLKHF_INJECTED`/`LLMHF_INJECTED` IME filter (fixes Vietnamese IME false interrupts), Skydive-style Double-Esc default session lock
-- [x] **v0.3.1** — Truly compact batch default (omits `steps[]`/`logs[]` unless `trace=true` or error), `require_verify` strict toggle, `1.5s` `all_visible` budget with `scanned_windows`/`truncated`, modal-safe popup hit-test, 450ms focus verify (`foreground_denied`), `pid`-bound `ref`, overlap-safe IoU+containment dedupe, `auto_focus=false` default with mandatory re-grounding, fixture-based QA & CI size budget ([CHANGELOG.md](CHANGELOG.md))
-- [ ] **v0.4** — Floating Win32 Status Pill, expanded background UIA patterns (`Toggle`, `Selection`, `Scroll`, `Text`), lightweight opt-in Browser CDP bridge, zero-copy DXGI / WGC capture &amp; reproducible benchmark suite
+- [x] **v0.3.1** — Truly compact batch default (omits `steps[]`/`logs[]` unless `trace=true` or error), `require_verify` strict toggle, `1.5s` `all_visible` budget with `scanned_windows`/`truncated`, modal-safe popup hit-test, 450ms focus verify (`foreground_denied`), `pid`-bound `ref`, overlap-safe IoU+containment dedupe, `auto_focus=false` default with mandatory re-grounding, fixture-based QA &amp; CI size budget ([CHANGELOG.md](CHANGELOG.md))
+- [x] **v0.4.0** — Opt-in **Floating Status Pill** (`--status-pill` / `VANTAGE_STATUS_PILL=1`, GDI + `tiny-skia`, off by default), **6 Background UIA patterns** (`Toggle`, `SelectionItem`, `ExpandCollapse`, `Scroll`, `RangeValue`, `Text` + `read_node`), **Wait/Settle** upgrades (`window_active`, `window_exists`, `uia_gone`, `uia_stable`, `quiet_ms`, `auto_settle`), and in-repo `scripts/qa_hostile.ps1`
+- [ ] **v0.5** — Vision fallback (`desktop_observe(scope="window")`, relative ROI, OCR preprocessing), lightweight opt-in Browser CDP bridge, zero-copy DXGI / WGC capture &amp; reproducible benchmark suite
 
 ---
 

@@ -2,8 +2,165 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+};
+
+// Tuần tự hóa các test GUI chia sẻ clipboard/foreground/cursor để chạy chuẩn không cần --test-threads=1
+static GUI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn win32_cursor_pos() -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+fn win32_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Kiểm tra cửa sổ Status Pill chỉ thuộc đúng tiến trình con target_pid (không bị nhiễu bởi instance Vantage khác)
+fn win32_pill_exists_for_pid(target_pid: u32) -> bool {
+    let cls: Vec<u16> = "VantageStatusPillClass\0".encode_utf16().collect();
+    let mut cur: HWND = std::ptr::null_mut();
+    loop {
+        cur = unsafe { FindWindowExW(std::ptr::null_mut(), cur, cls.as_ptr(), std::ptr::null()) };
+        if cur.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(cur, &mut pid);
+        }
+        if pid == target_pid {
+            return true;
+        }
+    }
+}
+
+/// Fixture WinForms (nhúng 1 WPF Slider qua ElementHost cho RangeValuePattern) chạy bằng powershell -STA
+struct WinFormsFixture {
+    child: Child,
+}
+
+impl WinFormsFixture {
+    fn spawn() -> Self {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, WindowsFormsIntegration, PresentationFramework
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'VantageS1FixtureForm'
+$form.StartPosition = 'Manual'
+$form.Location = New-Object System.Drawing.Point(80, 80)
+$form.Size = New-Object System.Drawing.Size(440, 420)
+
+$txt = New-Object System.Windows.Forms.TextBox
+$txt.Name = 'txtInput'
+$txt.AccessibleName = 'txtInput'
+$txt.Text = 'InitValue'
+$txt.Location = New-Object System.Drawing.Point(20, 20)
+$txt.Width = 240
+$form.Controls.Add($txt)
+
+$chk = New-Object System.Windows.Forms.CheckBox
+$chk.Name = 'chkAgree'
+$chk.Text = 'Accept Terms'
+$chk.Location = New-Object System.Drawing.Point(20, 55)
+$chk.AutoSize = $true
+$form.Controls.Add($chk)
+
+$rad1 = New-Object System.Windows.Forms.RadioButton
+$rad1.Name = 'radAlpha'
+$rad1.Text = 'Option Alpha'
+$rad1.Checked = $true
+$rad1.Location = New-Object System.Drawing.Point(20, 85)
+$rad1.AutoSize = $true
+$form.Controls.Add($rad1)
+
+$rad2 = New-Object System.Windows.Forms.RadioButton
+$rad2.Name = 'radBeta'
+$rad2.Text = 'Option Beta'
+$rad2.Location = New-Object System.Drawing.Point(160, 85)
+$rad2.AutoSize = $true
+$form.Controls.Add($rad2)
+
+$hostWpf = New-Object System.Windows.Forms.Integration.ElementHost
+$hostWpf.Location = New-Object System.Drawing.Point(20, 118)
+$hostWpf.Size = New-Object System.Drawing.Size(240, 72)
+$sp = New-Object System.Windows.Controls.StackPanel
+$cmb = New-Object System.Windows.Controls.ComboBox
+[System.Windows.Automation.AutomationProperties]::SetName($cmb, 'cmbMode')
+[void]$cmb.Items.Add('Fast')
+[void]$cmb.Items.Add('Safe')
+[void]$cmb.Items.Add('Ultra')
+$cmb.SelectedIndex = 0
+$sp.Children.Add($cmb) | Out-Null
+$slider = New-Object System.Windows.Controls.Slider
+$slider.Minimum = 0
+$slider.Maximum = 100
+$slider.Value = 20
+[System.Windows.Automation.AutomationProperties]::SetName($slider, 'trkLevel')
+$sp.Children.Add($slider) | Out-Null
+$hostWpf.Child = $sp
+$form.Controls.Add($hostWpf)
+
+$lst = New-Object System.Windows.Forms.ListBox
+$lst.Name = 'lstLogs'
+$lst.AccessibleName = 'lstLogs'
+for ($i = 1; $i -le 40; $i++) { [void]$lst.Items.Add("LogEntry $i") }
+$lst.Location = New-Object System.Drawing.Point(20, 200)
+$lst.Size = New-Object System.Drawing.Size(200, 95)
+$form.Controls.Add($lst)
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Name = 'lblStatus'
+$lblStatus.Text = 'Status: Idle'
+$lblStatus.Location = New-Object System.Drawing.Point(240, 210)
+$lblStatus.AutoSize = $true
+$form.Controls.Add($lblStatus)
+
+$lblBanner = New-Object System.Windows.Forms.Label
+$lblBanner.Name = 'lblBanner'
+$lblBanner.Text = 'TempBannerReady'
+$lblBanner.Location = New-Object System.Drawing.Point(240, 240)
+$lblBanner.AutoSize = $true
+$form.Controls.Add($lblBanner)
+
+$btn = New-Object System.Windows.Forms.Button
+$btn.Name = 'btnTrigger'
+$btn.Text = 'Trigger Update'
+$btn.Location = New-Object System.Drawing.Point(20, 315)
+$btn.Width = 140
+$btn.Add_Click({
+    $lblStatus.Text = 'Status: Updated'
+    $form.Controls.Remove($lblBanner)
+})
+$form.Controls.Add($btn)
+
+[void]$form.ShowDialog()
+"#;
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Không khởi chạy được WinForms fixture");
+        Self { child }
+    }
+}
+
+impl Drop for WinFormsFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// Cửa sổ fixture độc lập (Notepad) có RAII Drop guard tự dọn sạch kể cả khi test panic
 /// Hỗ trợ cả Windows 10 classic Notepad lẫn Windows 11 packaged Notepad (có thể đổi PID sau khi launch)
@@ -87,14 +244,18 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
+        Self::spawn_with_args(&["serve"])
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Self {
         let bin = env!("CARGO_BIN_EXE_vantage-mcp");
         let mut child = Command::new(bin)
-            .arg("serve")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("Không thể khởi chạy vantage-mcp serve");
+            .expect("Không thể khởi chạy vantage-mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -151,6 +312,7 @@ impl Drop for McpClient {
 
 #[test]
 fn qa_gate_1_to_5_full_adversarial_suite() {
+    let _gui_guard = GUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mcp = McpClient::spawn();
 
     // 0. Handshake & đủ 11 tools
@@ -167,9 +329,15 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     let list = mcp.request("tools/list", json!({}));
     let list_json_bytes = serde_json::to_string(&list["result"]).unwrap().len();
     assert!(
-        list_json_bytes < 12_288,
-        "tools/list phình vượt ngân sách 12 KB: {} bytes",
+        list_json_bytes < 12_000,
+        "tools/list phình vượt ngân sách 12,000 bytes: {} bytes",
         list_json_bytes
+    );
+    // Đảm bảo mặc định không truyền --status-pill thì tiến trình con này không tạo cửa sổ Floating Status Pill
+    assert!(
+        !win32_pill_exists_for_pid(mcp.child.id()),
+        "Không truyền --status-pill nhưng tiến trình con (pid={}) vẫn tạo VantageStatusPillClass!",
+        mcp.child.id()
     );
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11);
@@ -244,28 +412,43 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
     let (err, rst, _) = mcp.call_tool("safety_control", json!({ "action": "reset" }));
     assert!(!err && rst["reset"] == true);
 
-    // 1d. Pruned UIA Tree Diff + Compact Schema v0.2: compact full -> compact diff -> legacy non-compact
+    // 1d. Pruned UIA Tree Diff + Compact Schema: chạy trên cửa sổ fixture Notepad để luôn có UIA nodes (không flaky)
+    let frame1 = {
+        let mut diff_fx = WindowFixture::spawn_notepad(&mut mcp);
+        let diff_w = diff_fx.wait_window(&mut mcp);
+        let diff_hex = diff_w["hwnd_hex"].as_str().unwrap().to_string();
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": diff_hex }),
+        );
+        assert!(!err);
+
+        let (err, obs1, _) = mcp.call_tool(
+            "desktop_observe",
+            json!({ "image_mode": "none", "uia_mode": "full", "compact": true }),
+        );
+        assert!(!err);
+        let f1 = obs1["frame_id"].as_u64().unwrap();
+        assert_eq!(obs1["uia"]["mode"], "full");
+        assert!(obs1.get("monitors").and_then(|v| v.as_array()).is_some());
+        assert!(obs1["uia"].get("nodes").and_then(|v| v.as_array()).is_some());
+
+        let (err, obs2, _) = mcp.call_tool(
+            "desktop_observe",
+            json!({ "image_mode": "none", "uia_mode": "diff", "compact": true }),
+        );
+        assert!(!err);
+        let f2 = obs2["frame_id"].as_u64().unwrap();
+        assert!(f2 > f1);
+        assert_eq!(obs2["uia"]["mode"], "diff");
+        assert!(obs2.get("monitors").is_none());
+        f1
+    };
     let (err, obs1, _) = mcp.call_tool(
         "desktop_observe",
-        json!({ "image_mode": "none", "uia_mode": "full", "compact": true }),
+        json!({ "image_mode": "none", "uia_mode": "none", "compact": false }),
     );
     assert!(!err);
-    let frame1 = obs1["frame_id"].as_u64().unwrap();
-    assert_eq!(obs1["uia"]["mode"], "full");
-    // Lượt đầu tiên compact vẫn gửi monitors để thiết lập topology
-    assert!(obs1.get("monitors").and_then(|v| v.as_array()).is_some());
-    assert!(obs1["uia"].get("nodes").and_then(|v| v.as_array()).is_some());
-
-    let (err, obs2, _) = mcp.call_tool(
-        "desktop_observe",
-        json!({ "image_mode": "none", "uia_mode": "diff", "compact": true }),
-    );
-    assert!(!err);
-    let frame2 = obs2["frame_id"].as_u64().unwrap();
-    assert!(frame2 > frame1);
-    assert_eq!(obs2["uia"]["mode"], "diff");
-    // Lượt thứ 2 cùng topology_hash phải ẩn mảng monitors để nén token tối đa
-    assert!(obs2.get("monitors").is_none());
 
     // 1e. Dry-Run Preview v0.2 (không bấm thật, vẽ overlay hổ phách & vẫn chặn OWASP)
     let (err, dry_ok, _) = mcp.call_tool(
@@ -678,4 +861,508 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
         "Phát hiện rò rỉ RAM sau 12 chu kỳ capture+overlay: {:.1} MB",
         ram_mb
     );
+}
+
+#[test]
+fn qa_s1_background_uia_patterns_wait_settle_and_status_pill() {
+    let _gui_guard = GUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Kiểm thử toàn bộ 6 Background UIA Patterns + read_node + Wait/Settle trên WinForms fixture thật
+    {
+        let mut mcp = McpClient::spawn();
+        let _form = WinFormsFixture::spawn();
+
+        // Chờ Form xuất hiện qua condition mới `window_exists`
+        let (err, exists_res, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({
+                "condition": "window_exists",
+                "target": "VantageS1FixtureForm",
+                "timeout_ms": 8000,
+                "poll_ms": 100
+            }),
+        );
+        assert!(!err && exists_res["satisfied"] == true, "window_exists lỗi: {:?}", exists_res);
+
+        // Lấy HWND của Form và spawn 1 Notepad lên foreground để Form thực sự nằm ở NỀN (background thật!)
+        let (err, wlist, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "list", "target": "VantageS1FixtureForm" }),
+        );
+        assert!(!err);
+        let form_hwnd_hex = wlist["windows"][0]["hwnd_hex"].as_str().unwrap().to_string();
+
+        let mut blocker_np = WindowFixture::spawn_notepad(&mut mcp);
+        let np_win = blocker_np.wait_window(&mut mcp);
+        let np_hwnd_hex = np_win["hwnd_hex"].as_str().unwrap().to_string();
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": np_hwnd_hex }),
+        );
+        assert!(!err);
+
+        // Xác nhận window_active đúng cho Notepad, sai cho Form đang ở nền
+        let (err, wa_np, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "window_active", "target": np_hwnd_hex, "timeout_ms": 1000 }),
+        );
+        assert!(!err && wa_np["satisfied"] == true);
+        let (err, wa_form, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "window_active", "target": "VantageS1FixtureForm", "timeout_ms": 200 }),
+        );
+        assert!(err && wa_form["satisfied"] == false);
+
+        // A) TogglePattern trên CheckBox 'Accept Terms' ở nền + read_node xác nhận toggle_state == "on"
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, res_toggle, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "CheckBox", "name": "Accept Terms" },
+                        "uia_action": "toggle"
+                    },
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "CheckBox", "name": "Accept Terms" }
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "Background TogglePattern lỗi: {:?}", res_toggle);
+        assert!(res_toggle["steps"][0]["detail"].as_str().unwrap().contains("TogglePattern"));
+        assert_eq!(res_toggle["reads"][0]["toggle_state"], "on");
+        assert_eq!(win32_cursor_pos(), cursor_before, "Background TogglePattern không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Background TogglePattern không được làm đổi foreground!");
+
+        // Hồi quy #3: click_node với background=true/uia_action kèm button=right hoặc count=2 phải bị từ chối rõ ràng, không âm thầm toggle
+        let (err, right_bg, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "CheckBox", "name": "Accept Terms" },
+                        "button": "right"
+                    }
+                ]
+            }),
+        );
+        assert!(err && right_bg["status"] == "failed", "background + button=right phải báo lỗi: {:?}", right_bg);
+
+        let (err, dbl_pat, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": false,
+                "highlight": false,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "CheckBox", "name": "Accept Terms" },
+                        "uia_action": "toggle",
+                        "count": 2
+                    }
+                ]
+            }),
+        );
+        assert!(err && dbl_pat["status"] == "failed", "uia_action=toggle + count=2 phải báo lỗi: {:?}", dbl_pat);
+
+        // Xác nhận CheckBox vẫn nguyên "on" và hồi quy #2a: batch chỉ có read_node + require_verify=true phải verify_failed (và vẫn giữ reads[])
+        let (err, read_only_rv, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "require_verify": true,
+                "steps": [
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "CheckBox", "name": "Accept Terms" }
+                    }
+                ]
+            }),
+        );
+        assert!(err && read_only_rv["status"] == "verify_failed", "read_node đơn lẻ không được pass require_verify: {:?}", read_only_rv);
+        assert_eq!(read_only_rv["verified"], false);
+        assert_eq!(read_only_rv["reads"][0]["toggle_state"], "on");
+
+        // B) SelectionItemPattern trên RadioButton 'Option Beta' ở nền + read_node xác nhận selected == true
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, res_sel, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Radio", "name": "Option Beta" },
+                        "uia_action": "select"
+                    },
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Radio", "name": "Option Beta" }
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "Background SelectionItemPattern lỗi: {:?}", res_sel);
+        assert!(res_sel["steps"][0]["detail"].as_str().unwrap().contains("SelectionItemPattern"));
+        assert_eq!(res_sel["reads"][0]["selected"], true);
+        assert_eq!(win32_cursor_pos(), cursor_before, "Background SelectionItemPattern không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Background SelectionItemPattern không được làm đổi foreground!");
+
+        // C) ValuePattern trên TextBox 'txtInput' + RangeValuePattern trên Slider 'trkLevel' + read_node
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, res_val, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "set_node_value",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Edit", "name": "txtInput" },
+                        "text": "Hello S1 Tiếng Việt"
+                    },
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Edit", "name": "txtInput" }
+                    },
+                    {
+                        "op": "set_node_value",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Slider", "name": "trkLevel" },
+                        "text": "75"
+                    },
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Slider", "name": "trkLevel" }
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "Background Value/RangeValuePattern lỗi: {:?}", res_val);
+        assert_eq!(res_val["reads"][0]["text"], "Hello S1 Tiếng Việt");
+        assert!(res_val["steps"][2]["detail"].as_str().unwrap().contains("RangeValuePattern"));
+        assert_eq!(res_val["reads"][1]["range"][0], 75.0);
+        assert_eq!(win32_cursor_pos(), cursor_before, "Background Value/RangeValue không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Background Value/RangeValue không được làm đổi foreground!");
+
+        // D) ScrollPattern trên ListBox 'lstLogs' ở nền
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, res_scr, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "scroll",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "List", "name": "lstLogs" },
+                        "delta": -5
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "Background ScrollPattern lỗi: {:?}", res_scr);
+        assert!(res_scr["steps"][0]["detail"].as_str().unwrap().contains("ScrollPattern"));
+        assert_eq!(win32_cursor_pos(), cursor_before, "Background ScrollPattern không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Background ScrollPattern không được làm đổi foreground!");
+
+        // E) Ép sai pattern (uia_action="toggle" trên Button) sau read_node: phải báo lỗi rõ ràng, KHÔNG mất reads[], không giật chuột/focus
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, wrong_pat, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "steps": [
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Edit", "name": "txtInput" }
+                    },
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Button", "name": "Trigger Update" },
+                        "uia_action": "toggle"
+                    }
+                ]
+            }),
+        );
+        assert!(err && wrong_pat["status"] == "failed");
+        assert!(wrong_pat["error"].as_str().unwrap().contains("TogglePattern"));
+        assert_eq!(
+            wrong_pat["reads"][0]["text"], "Hello S1 Tiếng Việt",
+            "Lỗi ở bước sau không được làm mất reads[] đã đọc trước đó!"
+        );
+        assert_eq!(win32_cursor_pos(), cursor_before, "Background UIA lỗi không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Background UIA lỗi không được làm đổi foreground!");
+
+        // F) ExpandCollapsePattern trên ComboBox 'cmbMode' (expand -> collapse)
+        let cursor_before = win32_cursor_pos();
+        let fg_before = win32_foreground_hwnd();
+        let (err, res_exp, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "ComboBox", "name": "cmbMode" },
+                        "uia_action": "expand"
+                    },
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "ComboBox", "name": "cmbMode" },
+                        "uia_action": "collapse"
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "Background ExpandCollapsePattern lỗi: {:?}", res_exp);
+        assert!(res_exp["steps"][0]["detail"].as_str().unwrap().contains("ExpandCollapsePattern(expanded)"));
+        assert!(res_exp["steps"][1]["detail"].as_str().unwrap().contains("ExpandCollapsePattern(collapsed)"));
+        assert_eq!(win32_cursor_pos(), cursor_before, "ExpandCollapse không được di chuyển chuột!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "ExpandCollapse không được làm đổi foreground!");
+
+        // G) Focus Form + hồi quy #2b: [click_query vào label tĩnh không đổi UI, read_node] + require_verify=true -> phải verify_failed
+        let (err, _, _) = mcp.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": form_hwnd_hex }),
+        );
+        assert!(!err);
+        let (err, click_and_read_rv, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "highlight": false,
+                "require_verify": true,
+                "steps": [
+                    {
+                        "op": "click_query",
+                        "query": "Status: Idle",
+                        "scope": "active",
+                        "use_ocr": false
+                    },
+                    {
+                        "op": "read_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Edit", "name": "txtInput" }
+                    }
+                ]
+            }),
+        );
+        assert!(
+            err && click_and_read_rv["status"] == "verify_failed",
+            "click chưa verify + read_node với require_verify=true phải verify_failed: {:?}",
+            click_and_read_rv
+        );
+        assert_eq!(click_and_read_rv["verified"], false);
+        assert_eq!(click_and_read_rv["reads"][0]["text"], "Hello S1 Tiếng Việt");
+
+        // InvokePattern trên Button 'Trigger Update' + kiểm chứng Wait/Settle (`uia_text`, `uia_gone`, `uia_stable`, `pixel_settled` + `auto_settle`)
+        let (err, inv_res, _) = mcp.call_tool(
+            "desktop_act_batch",
+            json!({
+                "background": true,
+                "highlight": false,
+                "auto_settle": true,
+                "trace": true,
+                "steps": [
+                    {
+                        "op": "click_node",
+                        "target_window": form_hwnd_hex,
+                        "target": { "role": "Button", "name": "Trigger Update" },
+                        "uia_action": "invoke"
+                    }
+                ]
+            }),
+        );
+        assert!(!err, "InvokePattern + auto_settle lỗi: {:?}", inv_res);
+        assert!(inv_res["steps"][0]["detail"].as_str().unwrap().contains("InvokePattern"));
+        assert!(inv_res["steps"][0]["settled"].is_boolean());
+
+        let (err, wt_txt, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "uia_text", "target": "Status: Updated", "timeout_ms": 2000 }),
+        );
+        assert!(!err && wt_txt["satisfied"] == true, "uia_text lỗi: {:?}", wt_txt);
+
+        let (err, wt_gone, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "uia_gone", "target": "TempBannerReady", "timeout_ms": 2000 }),
+        );
+        assert!(!err && wt_gone["satisfied"] == true, "uia_gone lỗi: {:?}", wt_gone);
+
+        let (err, wt_stab, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "uia_stable", "timeout_ms": 2000, "quiet_ms": 120, "stable_ticks": 2 }),
+        );
+        assert!(!err && wt_stab["satisfied"] == true, "uia_stable lỗi: {:?}", wt_stab);
+
+        let (err, wt_px, _) = mcp.call_tool(
+            "desktop_wait_for",
+            json!({ "condition": "pixel_settled", "timeout_ms": 2000, "quiet_ms": 120, "stable_ticks": 2 }),
+        );
+        assert!(!err && wt_px["satisfied"] == true, "pixel_settled(quiet_ms) lỗi: {:?}", wt_px);
+    }
+
+    // 2. Kiểm thử Floating Status Pill opt-in (--status-pill): không cướp focus, không lộ trong list/find, không occlude click
+    {
+        let mut mcp_pill = McpClient::spawn_with_args(&["serve", "--status-pill"]);
+        let _ = mcp_pill.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "pill-qa", "version": "1.0" }
+            }),
+        );
+
+        let mut fx = WindowFixture::spawn_notepad(&mut mcp_pill);
+        let fw = fx.wait_window(&mut mcp_pill);
+        let fw_hex = fw["hwnd_hex"].as_str().unwrap().to_string();
+        let (err, obs_m, _) = mcp_pill.call_tool(
+            "desktop_observe",
+            json!({ "image_mode": "none", "uia_mode": "none" }),
+        );
+        assert!(!err);
+        let mon0 = &obs_m["monitors"][0]["bounds"];
+        let mon0_x = mon0["x"].as_i64().unwrap();
+        let mon0_y = mon0["y"].as_i64().unwrap();
+        let mon0_w = mon0["width"].as_i64().unwrap();
+        let mon0_h = mon0["height"].as_i64().unwrap();
+        // Đưa Notepad sang màn hình chính (monitor 0) rồi maximize + focus để phủ đúng vùng Pill
+        let (err, _, _) = mcp_pill.call_tool(
+            "window_manage",
+            json!({
+                "action": "resize_move",
+                "target": fw_hex,
+                "x": mon0_x + 40,
+                "y": mon0_y + 40,
+                "width": (mon0_w - 80).max(800),
+                "height": (mon0_h - 80).max(600)
+            }),
+        );
+        assert!(!err);
+        let (err, _, _) = mcp_pill.call_tool(
+            "window_manage",
+            json!({ "action": "maximize", "target": fw_hex }),
+        );
+        assert!(!err);
+        let (err, _, _) = mcp_pill.call_tool(
+            "window_manage",
+            json!({ "action": "focus", "target": fw_hex }),
+        );
+        assert!(!err);
+        let (err, wa_pill_np, _) = mcp_pill.call_tool(
+            "desktop_wait_for",
+            json!({
+                "condition": "window_active",
+                "target": fw_hex,
+                "timeout_ms": 3000,
+                "poll_ms": 50
+            }),
+        );
+        assert!(!err && wa_pill_np["satisfied"] == true, "window_active cho Notepad pill lỗi: {:?}", wa_pill_np);
+        let (err, obs_p, _) = mcp_pill.call_tool(
+            "desktop_observe",
+            json!({ "image_mode": "none", "uia_mode": "none" }),
+        );
+        assert!(!err);
+        let pill_cx = mon0_x + mon0_w / 2;
+        let pill_cy = mon0_y + 28;
+        let fid_p = obs_p["frame_id"].as_u64().unwrap();
+
+        let fg_before = win32_foreground_hwnd();
+        let cursor_before = win32_cursor_pos();
+
+        // Chạy batch có pill bật -> không cướp focus sang Pill và không làm dịch chuyển con trỏ chuột
+        let (err, b_res, _) = mcp_pill.call_tool(
+            "desktop_act_batch",
+            json!({
+                "highlight": false,
+                "steps": [{ "op": "wait", "ms": 120 }]
+            }),
+        );
+        assert!(!err && b_res["status"] == "completed");
+        let (_, act_p, _) = mcp_pill.call_tool("window_manage", json!({ "action": "active" }));
+        let act_title = act_p["active_window"]["title"].as_str().unwrap_or("");
+        assert!(!act_title.contains("Vantage.Overlay"), "Status Pill không được cướp focus!");
+        assert_eq!(win32_foreground_hwnd(), fg_before, "Status Pill không được làm đổi foreground!");
+        assert_eq!(win32_cursor_pos(), cursor_before, "Status Pill không được làm di chuyển con trỏ chuột!");
+
+        // Pill không được lọt vào window_manage list hay desktop_find(all_visible)
+        let (err, wl, _) = mcp_pill.call_tool(
+            "window_manage",
+            json!({ "action": "list", "target": "Vantage.Overlay" }),
+        );
+        assert!(!err && wl["windows"].as_array().unwrap().is_empty());
+        let (err, df, _) = mcp_pill.call_tool(
+            "desktop_find",
+            json!({ "query": "Vantage.Overlay.Pill", "scope": "all_visible", "use_ocr": false, "highlight": false }),
+        );
+        assert!(!err && df["count"] == 0);
+
+        // Click ngay đúng vị trí tọa độ Pill (trên Notepad đang maximize) KHÔNG được trả occluded_by Pill
+        let (err, clk_pill, _) = mcp_pill.call_tool(
+            "desktop_act_batch",
+            json!({
+                "frame_id": fid_p,
+                "fence_mode": "relaxed",
+                "highlight": false,
+                "steps": [{ "op": "click_point", "x": pill_cx, "y": pill_cy, "check_occlusion": true }]
+            }),
+        );
+        assert!(
+            !err && clk_pill["status"] == "completed",
+            "Pill không được chặn click tại ({},{}): {:?}",
+            pill_cx,
+            pill_cy,
+            clk_pill
+        );
+
+        // overlay_draw vẫn hoạt động song song bình thường cùng Pill
+        let (err, dr, _) = mcp_pill.call_tool(
+            "overlay_draw",
+            json!({
+                "shapes": [{ "kind": "box", "bounds": { "x": 120, "y": 120, "width": 160, "height": 80 } }],
+                "ttl_ms": 200
+            }),
+        );
+        assert!(!err && dr["drawn"] == 1);
+        let (err, cl, _) = mcp_pill.call_tool("overlay_draw", json!({ "shapes": [] }));
+        assert!(!err && cl["cleared"] == true);
+    }
 }

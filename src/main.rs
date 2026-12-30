@@ -21,7 +21,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Khởi chạy MCP Server trên giao thức stdio (mặc định)
-    Serve,
+    Serve {
+        /// Bật thanh trạng thái nổi Floating Status Pill (mặc định tắt; cũng hỗ trợ VANTAGE_STATUS_PILL=1)
+        #[arg(long, default_value_t = false)]
+        status_pill: bool,
+    },
     /// Chẩn đoán đầy đủ hệ thống: DPI, đa màn hình, Capture, UIA, WinRT OCR, Clipboard
     Doctor,
     /// Kiểm tra nhanh trả về JSON cho tự động hóa
@@ -43,9 +47,13 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Serve) {
-        Commands::Serve => {
-            if let Err(e) = mcp::run_stdio_server().await {
+    let env_pill = std::env::var("VANTAGE_STATUS_PILL")
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+
+    match cli.command.unwrap_or(Commands::Serve { status_pill: false }) {
+        Commands::Serve { status_pill } => {
+            if let Err(e) = mcp::run_stdio_server(status_pill || env_pill).await {
                 eprintln!("Vantage MCP server dừng do lỗi: {}", e);
                 std::process::exit(1);
             }

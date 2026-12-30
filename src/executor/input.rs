@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 /// Mã định danh riêng để watchdog phân biệt input do Vantage phát ra với input thật của người dùng
 pub const VANTAGE_INPUT_EXTRA_INFO: usize = 0x5641_4E54_4147_4501usize;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     #[default]

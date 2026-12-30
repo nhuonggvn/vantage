@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const SERVER_INSTRUCTIONS: &str = "vantage MCP v0.3.1: Windows-native hybrid GUI & OS control server. \
-Use desktop_find(scope='all_visible') to locate elements across visible windows (1.5s budget, early-exit on exact UIA match >=95) with pid+hwnd stable `ref`, `hwnd`, and `monitor_index`. \
-Use desktop_act_batch with `click_query` (`auto_focus` defaults false), `ref`, `verify`, `require_verify`, and `trace` (compact by default; full `steps[]` on error or `trace=true`). \
-WindowFromPoint occlusion guard blocks clicks through modal dialogs while allowing non-modal owned popups/menus.";
+const SERVER_INSTRUCTIONS: &str = "vantage MCP v0.4.0: Windows-native hybrid GUI & OS control server. \
+Use desktop_find(scope='all_visible') for cross-window UIA+OCR lookup with pid+hwnd stable `ref`. \
+Use desktop_act_batch with `background=true` + 6 UIA patterns (`uia_action`: invoke/toggle/select/expand/collapse/scroll, `set_node_value`, `read_node`), `auto_settle`, `verify`/`require_verify`, and compact default output (`trace=true` for steps/logs). \
+desktop_wait_for supports window_active, window_exists, uia_gone, uia_stable, and pixel_settled with quiet_ms. Optional Floating Status Pill via `--status-pill` or `VANTAGE_STATUS_PILL=1` (off by default).";
 
-pub async fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
-    let state = AppState::new();
+pub async fn run_stdio_server(status_pill: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let state = AppState::new(status_pill);
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let stdout = std::io::stdout();

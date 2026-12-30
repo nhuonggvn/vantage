@@ -86,11 +86,12 @@ fn tool_desktop_find() -> Value {
 }
 
 fn step_item_properties() -> Value {
-    json!({
+    let mut map = serde_json::Map::new();
+    let part1 = json!({
         "op": {
             "type": "string",
             "enum": [
-                "click_point", "click_node", "click_query", "set_node_value",
+                "click_point", "click_node", "read_node", "click_query", "set_node_value",
                 "move", "drag", "scroll", "type_text", "press_key",
                 "clipboard_paste", "focus_window", "wait", "wait_for"
             ]
@@ -109,8 +110,11 @@ fn step_item_properties() -> Value {
         "delta": { "type": "integer" },
         "node_id": { "type": "integer" },
         "ref": { "type": "string", "description": "Stable pid+hwnd ref_xxx from desktop_find." },
-        "target": { "description": "Window selector string (focus_window/wait_for) or {role,name,index} (click_node/set_node_value)." },
-        "anchor": { "type": "string", "enum": ["center", "left", "right", "top", "bottom"], "default": "center" },
+        "target": { "description": "Window selector (focus_window/wait_for) or {role,name,index} (click_node/read_node/set_node_value/scroll)." },
+        "uia_action": { "type": "string", "enum": ["auto", "invoke", "toggle", "select", "expand", "collapse", "scroll"], "default": "auto" },
+        "anchor": { "type": "string", "enum": ["center", "left", "right", "top", "bottom"], "default": "center" }
+    });
+    let part2 = json!({
         "auto_rescan": { "type": "boolean", "default": true },
         "prefer_invoke": { "type": "boolean", "default": false },
         "fallback_to_input": { "type": "boolean", "default": false },
@@ -128,9 +132,18 @@ fn step_item_properties() -> Value {
         "text": { "type": "string" },
         "chord": { "type": "array", "items": { "type": "string" }, "description": "Key array for press_key, e.g. [\"Ctrl\",\"v\"]." },
         "ms": { "type": "integer", "minimum": 1, "maximum": 5000 },
-        "condition": { "type": "string", "enum": ["window_contains", "uia_text", "ocr_text", "pixel_changed", "pixel_settled"] },
-        "timeout_ms": { "type": "integer", "default": 3000 }
-    })
+        "condition": { "type": "string", "enum": ["window_contains", "window_active", "window_exists", "uia_text", "uia_gone", "uia_stable", "ocr_text", "pixel_changed", "pixel_settled"] },
+        "timeout_ms": { "type": "integer", "default": 3000 },
+        "quiet_ms": { "type": "integer", "minimum": 60, "maximum": 5000 },
+        "stable_ticks": { "type": "integer", "minimum": 2, "maximum": 10 }
+    });
+    if let Value::Object(m1) = part1 {
+        map.extend(m1);
+    }
+    if let Value::Object(m2) = part2 {
+        map.extend(m2);
+    }
+    Value::Object(map)
 }
 
 fn tool_desktop_act_batch() -> Value {
@@ -151,7 +164,7 @@ fn tool_desktop_act_batch() -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 25,
-                    "description": "Ops: click_point{x,y} | click_node{node_id?|ref?|target?} | click_query{query,scope?,auto_focus?} | set_node_value{node_id?|ref?,text} | move{x,y} | drag{from_x,from_y,to_x,to_y} | scroll{x,y,delta} | type_text{text} | press_key{chord:string[]} | clipboard_paste{text} | focus_window{target} | wait{ms} | wait_for{condition,target?}.",
+                    "description": "Ops: click_point{x,y} | click_node{node_id?|ref?|target?,uia_action?,target_window?} | read_node{node_id?|ref?|target?,target_window?} | click_query{query,scope?,auto_focus?} | set_node_value{node_id?|ref?|target?,text} | move{x,y} | drag{from_x,from_y,to_x,to_y} | scroll{x?,y?,node_id?|ref?,delta} | type_text{text} | press_key{chord:string[]} | clipboard_paste{text} | focus_window{target} | wait{ms} | wait_for{condition,target?,quiet_ms?}.",
                     "items": {
                         "type": "object",
                         "required": ["op"],
@@ -161,8 +174,9 @@ fn tool_desktop_act_batch() -> Value {
                 "frame_id": { "type": "integer" },
                 "fence_mode": { "type": "string", "enum": ["relaxed", "strict"], "default": "relaxed" },
                 "verify": { "type": "boolean", "default": false, "description": "Enable post-action verification (returns verified: true/false)." },
-                "require_verify": { "type": "boolean", "default": false, "description": "If true and verified=false, return status='verify_failed' (default false keeps status='completed')." },
-                "trace": { "type": "boolean", "default": false, "description": "Include per-step steps[] details on success (always included on error)." },
+                "require_verify": { "type": "boolean", "default": false, "description": "If true and verified!=true, return status='verify_failed'." },
+                "auto_settle": { "type": "boolean", "default": false, "description": "Briefly wait for UIA/pixel settle after click/type/key (sets settled in trace, never fails on timeout)." },
+                "trace": { "type": "boolean", "default": false, "description": "Include per-step steps[] & logs[] on success (always included on error)." },
                 "expect": {
                     "type": "object",
                     "properties": {
@@ -237,7 +251,7 @@ fn tool_clipboard_io() -> Value {
 fn tool_desktop_wait_for() -> Value {
     json!({
         "name": "desktop_wait_for",
-        "description": "Poll until window_contains, uia_text, ocr_text, pixel_changed, or pixel_settled.",
+        "description": "Poll until window_contains/active/exists, uia_text/gone/stable, ocr_text, or pixel_changed/settled.",
         "annotations": {
             "title": "Wait For Condition",
             "readOnlyHint": true,
@@ -248,10 +262,12 @@ fn tool_desktop_wait_for() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "condition": { "type": "string", "enum": ["window_contains", "uia_text", "ocr_text", "pixel_changed", "pixel_settled"] },
+                "condition": { "type": "string", "enum": ["window_contains", "window_active", "window_exists", "uia_text", "uia_gone", "uia_stable", "ocr_text", "pixel_changed", "pixel_settled"] },
                 "target": { "type": "string" },
                 "timeout_ms": { "type": "integer", "default": 4000, "minimum": 100, "maximum": 15000 },
                 "poll_ms": { "type": "integer", "default": 100, "minimum": 40, "maximum": 500 },
+                "quiet_ms": { "type": "integer", "minimum": 60, "maximum": 5000 },
+                "stable_ticks": { "type": "integer", "minimum": 2, "maximum": 10 },
                 "monitor_index": { "type": "integer", "minimum": 0 }
             },
             "required": ["condition"]

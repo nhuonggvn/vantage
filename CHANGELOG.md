@@ -2,6 +2,22 @@
 
 All notable changes to `vantage` are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Opt-In Floating Status Pill (`--status-pill` / `VANTAGE_STATUS_PILL=1`):** Off by default (zero window/thread overhead when disabled). When enabled, displays a DPI-aware click-through Win32 status pill (`Acting...`, `Dry-Run`, `Locked (Double-Esc)`) rendered via `tiny-skia` + GDI premultiplied alpha text (0 new crates), excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), never steals focus or cursor, and stays at ~0% idle CPU.
+- **6 Background UIA Patterns & `read_node`:** Expanded background UIA worker beyond `Invoke`/`Value` to support `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ScrollPattern`, `RangeValuePattern`, and `TextPattern` directly on background windows (even when occluded, without moving the mouse or changing foreground):
+  - `click_node` supports explicit `uia_action` (`auto` | `invoke` | `toggle` | `select` | `expand` | `collapse` | `scroll`) and `target_window`; explicit patterns never silently fall back to mouse clicks.
+  - `set_node_value` tries `ValuePattern`, then `RangeValuePattern` (clamped to `[min, max]`), before optional input fallback.
+  - `scroll` supports `node_id`/`ref`/`target` via `ScrollPattern` in background mode.
+  - New `read_node` batch op returns text/value (`TextPattern` -> `ValuePattern` -> `RangeValuePattern` -> `Name`), `toggle_state`, `selected`, `expand_state`, `range`, and supported `patterns` (password fields are redacted to `[PASSWORD]`).
+- **Wait & Settle Upgrades:** Added `window_active`, `window_exists`, `uia_gone`, and `uia_stable` to `desktop_wait_for` + `quiet_ms`/`stable_ticks` support for `pixel_settled`/`uia_stable`, plus opt-in `auto_settle` (`default: false`) on `desktop_act_batch` (records `settled: true/false` in trace without failing on timeout).
+- **In-Repo Hostile QA & WinForms Fixture Suite:** Added `scripts/qa_hostile.ps1` and WinForms background UIA + Status Pill integration tests in `tests/adversarial_qa.rs`.
+
+### Changed
+- Clarified README binary sizes (`~2.4 MB` gnullvm release / `~2.8 MB` MSVC) and RAM (`~13 MB` idle / `~37 MB` peak), plus CI vs. local live 5-gate QA scope.
+- Kept `auto_focus=false`, `trace=false`, `require_verify=false`, and `auto_settle=false` defaults intact, with `tools/list` strictly `< 12,000 bytes`.
+
 ## [0.3.1] - 2026-12-31
 
 ### Added
