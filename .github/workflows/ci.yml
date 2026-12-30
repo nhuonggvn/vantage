@@ -1,0 +1,30 @@
+name: CI (Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --bin vantage-mcp
+      - name: Build release binary
+        run: cargo build --release
+      - name: Verify binary size and CLI
+        shell: pwsh
+        run: |
+          $exe = ".\target\release\vantage-mcp.exe"
+          $mb = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "Built vantage-mcp.exe ($mb MB)"
+          & $exe --version
