@@ -1,4 +1,6 @@
-// Module chụp màn hình tốc độ cao (GDI BitBlt hỗ trợ đa màn hình tọa độ âm & ROI crop)
+// Module chụp màn hình tốc độ cao (GDI BitBlt hỗ trợ đa màn hình tọa độ âm, ROI crop và resize trước khi annotate)
+pub mod annotate;
+
 use crate::geometry::Rect;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageBuffer, ImageFormat, Rgba, codecs::jpeg::JpegEncoder, imageops::FilterType};
@@ -64,41 +66,54 @@ impl CapturedFrame {
         count
     }
 
-    /// Mã hóa sang JPEG Base64 có tùy chọn thu nhỏ theo max_edge để tiết kiệm token LLM
-    pub fn to_jpeg_base64(&self, max_edge: Option<u32>, quality: u8) -> Result<(String, u32, u32), CaptureError> {
+    /// Thu nhỏ khung hình về bộ đệm RGBA ở đúng độ phân giải gửi đi (để vẽ annotation sắc nét sau resize)
+    pub fn resize_to_rgba(&self, max_edge: Option<u32>) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+        let should_resize = matches!(max_edge, Some(limit) if limit > 0 && (self.width > limit || self.height > limit));
+        if !should_resize {
+            return Ok((self.rgba.clone(), self.width, self.height));
+        }
+        let limit = max_edge.unwrap_or(self.width);
         let img = ImageBuffer::<Rgba<u8>, _>::from_raw(self.width, self.height, self.rgba.clone())
             .ok_or_else(|| CaptureError::Encode("Không thể dựng ImageBuffer từ RGBA".to_string()))?;
-
-        let dynamic = image::DynamicImage::ImageRgba8(img);
-        let resized = match max_edge {
-            Some(limit) if limit > 0 && (self.width > limit || self.height > limit) => {
-                dynamic.resize(limit, limit, FilterType::Triangle)
-            }
-            _ => dynamic,
-        };
-
-        let out_w = resized.width();
-        let out_h = resized.height();
-        let rgb = resized.to_rgb8();
-
-        let mut buf = Vec::with_capacity((out_w * out_h / 6) as usize);
-        let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality.clamp(35, 95));
-        encoder
-            .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-            .map_err(|e| CaptureError::Encode(e.to_string()))?;
-
-        Ok((STANDARD.encode(&buf), out_w, out_h))
+        let resized = image::DynamicImage::ImageRgba8(img)
+            .resize(limit, limit, FilterType::Triangle)
+            .to_rgba8();
+        let (ow, oh) = resized.dimensions();
+        Ok((resized.into_raw(), ow, oh))
     }
 
-    /// Mã hóa sang PNG Base64 không nén mất mát (dành cho ROI soi chữ siêu nhỏ)
-    pub fn to_png_base64(&self) -> Result<String, CaptureError> {
-        let img = ImageBuffer::<Rgba<u8>, _>::from_raw(self.width, self.height, self.rgba.clone())
+    /// Mã hóa bộ đệm RGBA có sẵn (sau resize/annotate) sang JPEG Base64 mà không resize lại
+    pub fn encode_rgba_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<String, CaptureError> {
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut buf = Vec::with_capacity(((width * height) / 6).max(1024) as usize);
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality.clamp(35, 95));
+        encoder
+            .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .map_err(|e| CaptureError::Encode(e.to_string()))?;
+        Ok(STANDARD.encode(&buf))
+    }
+
+    /// Mã hóa bộ đệm RGBA có sẵn sang PNG Base64 không nén mất mát
+    pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<String, CaptureError> {
+        let img = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba.to_vec())
             .ok_or_else(|| CaptureError::Encode("Không thể dựng ImageBuffer từ RGBA".to_string()))?;
         let mut cursor = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut cursor, ImageFormat::Png)
             .map_err(|e| CaptureError::Encode(e.to_string()))?;
         Ok(STANDARD.encode(cursor.into_inner()))
+    }
+
+    /// Mã hóa sang JPEG Base64 có tùy chọn thu nhỏ theo max_edge để tiết kiệm token LLM
+    pub fn to_jpeg_base64(&self, max_edge: Option<u32>, quality: u8) -> Result<(String, u32, u32), CaptureError> {
+        let (rgba, out_w, out_h) = self.resize_to_rgba(max_edge)?;
+        let b64 = Self::encode_rgba_jpeg(&rgba, out_w, out_h, quality)?;
+        Ok((b64, out_w, out_h))
     }
 }
 

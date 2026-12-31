@@ -1,9 +1,11 @@
 // Module quản lý cửa sổ hệ điều hành (list, active, focus, launch, resize, minimize/maximize/close)
 use crate::geometry::Rect;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::process::Command;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr::null_mut;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::core::BOOL;
@@ -11,15 +13,17 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
+    UI::Shell::ShellExecuteW,
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_STYLE,
-        GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, SWP_NOZORDER, WM_CLOSE, WS_CAPTION, WS_POPUP, WindowFromPoint,
+        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOZORDER,
+        WM_CLOSE, WS_CAPTION, WS_POPUP, WindowFromPoint,
     },
 };
 
@@ -133,10 +137,43 @@ pub fn inspect_window(hwnd: HWND) -> Option<WindowInfo> {
     }
 }
 
+/// Lấy tọa độ vật lý hiện tại của con trỏ chuột (dùng để đánh dấu trên ảnh annotate)
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
 /// Lấy cửa sổ đang nằm trên cùng (foreground)
 pub fn get_active_window() -> Option<WindowInfo> {
     let fg = unsafe { GetForegroundWindow() };
     inspect_window(fg)
+}
+
+/// Kiểm tra nhanh (5 điểm mẫu) xem cửa sổ có đang bị cửa sổ khác che phủ khi chụp WYSIWYG hay không
+pub fn is_window_occluded(win: &WindowInfo) -> bool {
+    if win.is_foreground || win.bounds.width < 12 || win.bounds.height < 12 {
+        return false;
+    }
+    let b = win.bounds;
+    let pts = [
+        b.center(),
+        (b.x + b.width / 4, b.y + b.height / 4),
+        (b.x + (b.width * 3) / 4, b.y + b.height / 4),
+        (b.x + b.width / 4, b.y + (b.height * 3) / 4),
+        (b.x + (b.width * 3) / 4, b.y + (b.height * 3) / 4),
+    ];
+    for (px, py) in pts {
+        if let Some(hit) = window_at_point(px, py) {
+            if !is_allowed_overlay_or_popup(hit.hwnd, win.hwnd) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Kiểm tra cửa sổ top-level thực sự nằm trên cùng tại tọa độ pixel vật lý (x, y) bằng WindowFromPoint
@@ -382,12 +419,60 @@ pub fn maximize_window(hwnd_val: isize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn close_window(hwnd_val: isize) -> Result<(), String> {
-    let ok = unsafe { PostMessageW(hwnd_val as HWND, WM_CLOSE, 0, 0) };
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloseResult {
+    pub closed: String,
+    pub hwnd: String,
+    pub pid: u32,
+    pub window_closed: bool,
+    pub process_exited: bool,
+}
+
+fn is_process_exited(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code != STILL_ACTIVE
+    }
+}
+
+/// Gửi WM_CLOSE và poll best-effort tối đa 350ms để báo rõ cửa sổ đã đóng và tiến trình đã thoát hay ẩn xuống tray
+pub fn close_window_verified(hwnd_val: isize) -> Result<CloseResult, String> {
+    let hwnd = hwnd_val as HWND;
+    let info = inspect_window(hwnd).ok_or_else(|| "Không đọc được cửa sổ cần đóng".to_string())?;
+    let ok = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     if ok == 0 {
         return Err("Không gửi được thông điệp WM_CLOSE tới cửa sổ".to_string());
     }
-    Ok(())
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let mut window_closed = false;
+    let mut process_exited = false;
+    while Instant::now() < deadline {
+        window_closed = unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 };
+        process_exited = is_process_exited(info.pid);
+        if window_closed && process_exited {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(CloseResult {
+        closed: info.title,
+        hwnd: info.hwnd_hex,
+        pid: info.pid,
+        window_closed,
+        process_exited,
+    })
 }
 
 pub fn resize_move_window(hwnd_val: isize, x: i32, y: i32, width: i32, height: i32) -> Result<WindowInfo, String> {
@@ -404,38 +489,334 @@ pub fn resize_move_window(hwnd_val: isize, x: i32, y: i32, width: i32, height: i
     inspect_window(hwnd).ok_or_else(|| "Không đọc được cửa sổ sau khi đổi kích thước".to_string())
 }
 
-/// Khởi chạy ứng dụng hoặc mở URL bằng Windows Shell mặc định
-pub fn launch_app_or_url(target: &str, args: Option<&[String]>) -> Result<String, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchResult {
+    pub message: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMatch {
+    None,
+    Single { name: String, target: String },
+    Ambiguous(Vec<String>),
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Gọi Win32 ShellExecuteW trực tiếp (không đi qua `cmd /C start`) cho URL, .lnk và shell:AppsFolder
+fn shell_execute_open(target: &str, params: Option<&str>) -> Result<(), String> {
+    let verb = to_wide_null("open");
+    let file = to_wide_null(target);
+    let p_wide = params.map(to_wide_null);
+    let p_ptr = p_wide.as_ref().map(|v| v.as_ptr()).unwrap_or(null_mut());
+    let ret = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            p_ptr,
+            null_mut(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if ret <= 32 {
+        return Err(format!("ShellExecuteW thất bại (mã {}) cho '{}'", ret, target));
+    }
+    Ok(())
+}
+
+/// Chặn ký tự shell-injection nguy hiểm trong tên ứng dụng
+pub fn has_unsafe_launch_chars(target: &str) -> bool {
+    target
+        .chars()
+        .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\r' | '\n'))
+}
+
+/// Chấm điểm danh sách ứng viên Start Menu / AppsFolder theo truy vấn (trả Ambiguous nếu nhiều ứng viên ngang điểm)
+pub fn rank_launch_candidates(query: &str, entries: &[(String, String)]) -> LaunchMatch {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return LaunchMatch::None;
+    }
+    let mut scored: Vec<(u32, &str, &str)> = Vec::new();
+    for (name, target) in entries {
+        let nl = name.trim().to_lowercase();
+        if nl.is_empty()
+            || nl.contains("uninst")
+            || nl.contains("gỡ cài đặt")
+            || nl.starts_with("readme")
+            || nl.starts_with("help ")
+        {
+            continue;
+        }
+        let score = if nl == q {
+            100
+        } else if nl.starts_with(&q) {
+            88
+        } else if nl.split_whitespace().any(|tok| tok == q) {
+            84
+        } else if nl.contains(&q) {
+            72
+        } else {
+            0
+        };
+        if score > 0 {
+            scored.push((score, name.as_str(), target.as_str()));
+        }
+    }
+    if scored.is_empty() {
+        return LaunchMatch::None;
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+    // Loại bỏ trùng tên (ví dụ cùng shortcut ở cả ProgramData và AppData)
+    let mut dedup: Vec<(u32, String, String)> = Vec::new();
+    for (sc, nm, tg) in scored {
+        if !dedup.iter().any(|(_, existing, _)| existing.eq_ignore_ascii_case(nm)) {
+            dedup.push((sc, nm.to_string(), tg.to_string()));
+        }
+    }
+    if dedup.len() >= 2 && dedup[0].0 < 100 && dedup[0].0.saturating_sub(dedup[1].0) < 10 {
+        let cands: Vec<String> = dedup.into_iter().take(5).map(|(_, n, _)| n).collect();
+        return LaunchMatch::Ambiguous(cands);
+    }
+    LaunchMatch::Single {
+        name: dedup[0].1.clone(),
+        target: dedup[0].2.clone(),
+    }
+}
+
+/// Quét thuần Rust tất cả shortcut `.lnk` trong Start Menu (ProgramData + AppData, tối đa 4 cấp, < 15ms)
+pub fn collect_start_menu_lnks_in_dirs(roots: &[PathBuf]) -> Vec<(String, String)> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+        if depth > 4 || out.len() >= 800 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    out.push((stem.to_string(), path.to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        if root.exists() {
+            walk(root, 0, &mut out);
+        }
+    }
+    out
+}
+
+fn default_start_menu_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    dirs
+}
+
+/// Fallback cuối (có cache) cho ứng dụng Microsoft Store / UWP không có file `.lnk` cổ điển
+fn cached_start_apps() -> Vec<(String, String)> {
+    static CACHE: OnceLock<Mutex<Option<Vec<(String, String)>>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref list) = *guard {
+        return list.clone();
+    }
+    // Không bao giờ nội suy input người dùng vào PowerShell; chỉ liệt kê danh sách rồi lọc trong Rust
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Get-StartApps | ForEach-Object { ($_.Name -replace '\\|',' ') + '|' + $_.AppID }",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+
+    let mut apps = Vec::new();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((name, app_id)) = line.split_once('|') {
+                    let n = name.trim();
+                    let id = app_id.trim();
+                    if !n.is_empty() && !id.is_empty() {
+                        apps.push((n.to_string(), id.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    *guard = Some(apps.clone());
+    apps
+}
+
+fn poll_launched_window(before_hwnds: &HashSet<isize>, spawned_pid: Option<u32>, hint: &str) -> Option<WindowInfo> {
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    let hint_l = hint.trim().to_lowercase();
+    while Instant::now() < deadline {
+        let cur = list_windows(None);
+        // Ưu tiên khớp chính xác PID vừa spawn (không bao giờ nhận nhầm cửa sổ cũ trong before_hwnds)
+        if let Some(pid) = spawned_pid {
+            if let Some(w) = cur.iter().find(|w| w.pid == pid && !before_hwnds.contains(&w.hwnd)) {
+                return Some(w.clone());
+            }
+        }
+        if let Some(w) = cur.iter().find(|w| !before_hwnds.contains(&w.hwnd)) {
+            return Some(w.clone());
+        }
+        // Chỉ fallback theo hint khi KHÔNG có spawned_pid (trường hợp ShellExecuteW kích hoạt lại app single-instance)
+        if spawned_pid.is_none() && !hint_l.is_empty() {
+            if let Some(w) = cur.iter().find(|w| {
+                w.is_foreground
+                    && (w.title.to_lowercase().contains(&hint_l)
+                        || w.process_name.to_lowercase().contains(&hint_l))
+            }) {
+                return Some(w.clone());
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    None
+}
+
+/// Khởi chạy ứng dụng hoặc mở URL bằng đường nhanh trực tiếp -> Start Menu .lnk (ShellExecuteW) -> AppsFolder fallback
+pub fn launch_app_or_url(target: &str, args: Option<&[String]>) -> Result<LaunchResult, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("Target khởi chạy rỗng".to_string());
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", trimmed]);
-        cmd.spawn()
-            .map_err(|e| format!("Không thể mở URL '{}': {}", trimmed, e))?;
-        return Ok(format!("Đã mở URL: {}", trimmed));
+        shell_execute_open(trimmed, None)?;
+        return Ok(LaunchResult {
+            message: format!("Đã mở URL: {}", trimmed),
+            method: "shell_execute_url".to_string(),
+            pid: None,
+            window: None,
+        });
+    }
+    if has_unsafe_launch_chars(trimmed) {
+        return Err(format!(
+            "Target '{}' chứa ký tự điều khiển shell không hợp lệ (OWASP LLM06)",
+            trimmed
+        ));
     }
 
+    let before_hwnds: HashSet<isize> = list_windows(None).into_iter().map(|w| w.hwnd).collect();
+    let joined_params = args.filter(|a| !a.is_empty()).map(|a| a.join(" "));
+
+    // 1. Nếu là đường dẫn .lnk tồn tại trực tiếp -> ShellExecuteW ngay
+    let as_path = Path::new(trimmed);
+    if as_path.exists()
+        && as_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+    {
+        shell_execute_open(trimmed, joined_params.as_deref())?;
+        let hint = as_path.file_stem().and_then(|s| s.to_str()).unwrap_or(trimmed);
+        let win = poll_launched_window(&before_hwnds, None, hint);
+        return Ok(LaunchResult {
+            message: format!("Đã khởi chạy shortcut '{}'", trimmed),
+            method: "shell_execute_lnk".to_string(),
+            pid: win.as_ref().map(|w| w.pid),
+            window: win,
+        });
+    }
+
+    // 2. Đường nhanh trực tiếp (exe có trong PATH hoặc đường dẫn đầy đủ; đóng hẳn stdio để không giữ pipe MCP)
     let mut cmd = Command::new(trimmed);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(arg_list) = args {
         cmd.args(arg_list);
     }
-    match cmd.spawn() {
-        Ok(child) => Ok(format!("Đã khởi chạy '{}' (PID {})", trimmed, child.id())),
-        Err(_) => {
-            // Fallback sang ShellExecute qua `cmd /C start` cho ứng dụng UWP / App Alias
-            let mut shell_cmd = Command::new("cmd");
-            shell_cmd.args(["/C", "start", "", trimmed]);
-            if let Some(arg_list) = args {
-                shell_cmd.args(arg_list);
-            }
-            shell_cmd
-                .spawn()
-                .map_err(|e| format!("Không thể khởi chạy '{}': {}", trimmed, e))?;
-            Ok(format!("Đã khởi chạy qua Windows Shell: {}", trimmed))
+    if let Ok(child) = cmd.spawn() {
+        let spawned_pid = child.id();
+        let win = poll_launched_window(&before_hwnds, Some(spawned_pid), trimmed);
+        return Ok(LaunchResult {
+            message: format!("Đã khởi chạy '{}' (PID {})", trimmed, spawned_pid),
+            method: "direct_spawn".to_string(),
+            pid: Some(spawned_pid),
+            window: win,
+        });
+    }
+
+    // 3. Quét Start Menu .lnk thuần Rust (< 15ms) -> mở bằng ShellExecuteW
+    let lnks = collect_start_menu_lnks_in_dirs(&default_start_menu_dirs());
+    match rank_launch_candidates(trimmed, &lnks) {
+        LaunchMatch::Single { name, target: lnk_path } => {
+            shell_execute_open(&lnk_path, joined_params.as_deref())?;
+            let win = poll_launched_window(&before_hwnds, None, &name);
+            return Ok(LaunchResult {
+                message: format!("Đã khởi chạy '{}' qua Start Menu ({})", name, lnk_path),
+                method: "start_menu_lnk".to_string(),
+                pid: win.as_ref().map(|w| w.pid),
+                window: win,
+            });
         }
+        LaunchMatch::Ambiguous(cands) => {
+            return Err(format!(
+                "Nhiều ứng dụng Start Menu khớp '{}': {}. Hãy truyền tên đầy đủ hơn.",
+                trimmed,
+                cands.join(", ")
+            ));
+        }
+        LaunchMatch::None => {}
+    }
+
+    // 4. Fallback cuối: danh sách AppsFolder (có cache) cho ứng dụng Microsoft Store / UWP
+    let apps = cached_start_apps();
+    match rank_launch_candidates(trimmed, &apps) {
+        LaunchMatch::Single { name, target: app_id } => {
+            let uri = format!("shell:AppsFolder\\{}", app_id);
+            shell_execute_open(&uri, None)?;
+            let win = poll_launched_window(&before_hwnds, None, &name);
+            Ok(LaunchResult {
+                message: format!("Đã khởi chạy '{}' qua AppsFolder ({})", name, app_id),
+                method: "apps_folder".to_string(),
+                pid: win.as_ref().map(|w| w.pid),
+                window: win,
+            })
+        }
+        LaunchMatch::Ambiguous(cands) => Err(format!(
+            "Nhiều ứng dụng AppsFolder khớp '{}': {}. Hãy truyền tên đầy đủ hơn.",
+            trimmed,
+            cands.join(", ")
+        )),
+        LaunchMatch::None => Err(format!(
+            "Không tìm thấy ứng dụng '{}' trong PATH, Start Menu (.lnk) hoặc AppsFolder",
+            trimmed
+        )),
     }
 }
 
@@ -454,5 +835,46 @@ mod tests {
         assert!(is_non_modal_popup_class_and_style("#32768", WS_POPUP, true));
         assert!(is_non_modal_popup_class_and_style("tooltips_class32", WS_POPUP, false));
         assert!(is_non_modal_popup_class_and_style("Chrome_WidgetWin_2", WS_POPUP, true));
+    }
+
+    #[test]
+    fn launch_matcher_handles_fuzzy_ambiguity_synthetic_lnk_and_injection() {
+        assert!(has_unsafe_launch_chars("notepad & calc"));
+        assert!(has_unsafe_launch_chars("imou; rm -rf"));
+        assert!(!has_unsafe_launch_chars("Imou Life"));
+
+        let entries = vec![
+            ("Imou".to_string(), "C:\\Start\\Imou.lnk".to_string()),
+            ("Imou.uninst".to_string(), "C:\\Start\\Imou.uninst.lnk".to_string()),
+            ("Uninstall Imou Life".to_string(), "C:\\Start\\Uninstall Imou Life.lnk".to_string()),
+            ("Visual Studio Code".to_string(), "C:\\Start\\VSCode.lnk".to_string()),
+            ("Visual Studio 2022".to_string(), "C:\\Start\\VS2022.lnk".to_string()),
+        ];
+
+        // Bỏ qua cả Imou.uninst và Uninstall, khớp duy nhất "Imou" ngay cả khi gõ tiền tố "imo"
+        assert_eq!(
+            rank_launch_candidates("imo", &entries),
+            LaunchMatch::Single {
+                name: "Imou".to_string(),
+                target: "C:\\Start\\Imou.lnk".to_string()
+            }
+        );
+
+        // Nhiều ứng viên ngang điểm -> trả Ambiguous, không chọn bừa
+        match rank_launch_candidates("visual studio", &entries) {
+            LaunchMatch::Ambiguous(list) => assert_eq!(list.len(), 2),
+            other => panic!("Phải trả Ambiguous cho 'visual studio', nhận: {:?}", other),
+        }
+
+        // Kiểm tra quét thư mục .lnk giả lập thật trên đĩa tạm
+        let tmp_dir = std::env::temp_dir().join(format!("vantage_lnk_test_{}", std::process::id()));
+        let sub = tmp_dir.join("Imou");
+        std::fs::create_dir_all(&sub).unwrap();
+        let fake_lnk = sub.join("Imou Life.lnk");
+        std::fs::write(&fake_lnk, b"").unwrap();
+        let found = collect_start_menu_lnks_in_dirs(std::slice::from_ref(&tmp_dir));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "Imou Life");
     }
 }

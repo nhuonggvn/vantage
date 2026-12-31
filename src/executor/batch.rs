@@ -30,6 +30,25 @@ pub enum FenceMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    #[default]
+    Physical,
+    Norm1000,
+    ImagePx,
+}
+
+/// Khung ảnh đã cấp cho model (gắn chặt frame_id để chống bấm theo ảnh cũ)
+#[derive(Debug, Clone)]
+pub struct ImageFrame {
+    pub frame_id: u64,
+    pub capture: Rect,
+    pub delivered: (u32, u32),
+    pub hwnd: Option<isize>,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ClickAnchor {
     #[default]
     Center,
@@ -312,6 +331,8 @@ pub struct FrameFence {
 #[derive(Debug, Clone)]
 pub struct BatchOptions<'a> {
     pub fence_mode: FenceMode,
+    pub coord_space: CoordSpace,
+    pub image_frame: Option<ImageFrame>,
     pub highlight: bool,
     pub dry_run: bool,
     pub background: bool,
@@ -350,6 +371,9 @@ pub struct BatchReport {
     pub steps: Option<Vec<StepReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<Vec<String>>,
+    /// Tọa độ vật lý của cú click cuối cùng (nội bộ, dùng cho return_click_roi)
+    #[serde(skip)]
+    pub last_click_point: Option<(i32, i32)>,
 }
 
 impl BatchReport {
@@ -369,22 +393,125 @@ impl BatchReport {
             reads: None,
             steps: None,
             logs: None,
+            last_click_point: None,
         }
     }
 }
 
-fn resolve_xy(
+/// Quy đổi tọa độ từ hệ tọa độ cấp batch (physical / norm1000 / image_px) sang pixel vật lý; reject khi ngoài biên
+pub fn resolve_xy_in_space(
     topo: &DisplayTopology,
+    coord_space: CoordSpace,
+    image_frame: Option<&ImageFrame>,
+    frame_invalidated: bool,
     x: f64,
     y: f64,
     normalized: bool,
     monitor_index: Option<usize>,
-) -> (i32, i32) {
-    if normalized {
-        topo.normalized_to_physical(monitor_index, x, y)
-    } else {
-        (x.round() as i32, y.round() as i32)
+) -> Result<(i32, i32), (bool, String)> {
+    match coord_space {
+        CoordSpace::Physical => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err((false, "Tọa độ không phải số hữu hạn".to_string()));
+            }
+            if normalized {
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    return Err((
+                        false,
+                        format!("Tọa độ normalized ({}, {}) vượt ngoài phạm vi [0..1]", x, y),
+                    ));
+                }
+                Ok(topo.normalized_to_physical(monitor_index, x, y))
+            } else {
+                Ok((x.round() as i32, y.round() as i32))
+            }
+        }
+        CoordSpace::Norm1000 => {
+            if frame_invalidated {
+                return Err((
+                    true,
+                    "stale_frame: Frame ảnh đã mất hiệu lực do thao tác chuyển cửa sổ/chờ trước đó trong batch. Hãy gọi desktop_observe lại.".to_string(),
+                ));
+            }
+            let Some(img) = image_frame else {
+                return Err((
+                    true,
+                    "stale_frame: coord_space='norm1000' yêu cầu frame_id khớp ảnh desktop_observe gần nhất".to_string(),
+                ));
+            };
+            if !x.is_finite() || !y.is_finite() || !(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y) {
+                return Err((
+                    false,
+                    format!(
+                        "Tọa độ norm1000 ({}, {}) nằm ngoài phạm vi hợp lệ [0..1000] (từ chối, không clamp)",
+                        x, y
+                    ),
+                ));
+            }
+            let max_dx = img.capture.width.saturating_sub(1).max(0) as f64;
+            let max_dy = img.capture.height.saturating_sub(1).max(0) as f64;
+            let px = img.capture.x + ((x / 1000.0) * max_dx).round() as i32;
+            let py = img.capture.y + ((y / 1000.0) * max_dy).round() as i32;
+            Ok((px, py))
+        }
+        CoordSpace::ImagePx => {
+            if frame_invalidated {
+                return Err((
+                    true,
+                    "stale_frame: Frame ảnh đã mất hiệu lực do thao tác chuyển cửa sổ/chờ trước đó trong batch. Hãy gọi desktop_observe lại.".to_string(),
+                ));
+            }
+            let Some(img) = image_frame else {
+                return Err((
+                    true,
+                    "stale_frame: coord_space='image_px' yêu cầu frame_id khớp ảnh desktop_observe gần nhất".to_string(),
+                ));
+            };
+            let dw = img.delivered.0 as f64;
+            let dh = img.delivered.1 as f64;
+            if !x.is_finite() || !y.is_finite() || x < 0.0 || x >= dw || y < 0.0 || y >= dh {
+                return Err((
+                    false,
+                    format!(
+                        "Tọa độ image_px ({}, {}) nằm ngoài kích thước ảnh delivered {}x{} (từ chối, không clamp)",
+                        x, y, img.delivered.0, img.delivered.1
+                    ),
+                ));
+            }
+            let denom_x = (dw - 1.0).max(1.0);
+            let denom_y = (dh - 1.0).max(1.0);
+            let max_dx = img.capture.width.saturating_sub(1).max(0) as f64;
+            let max_dy = img.capture.height.saturating_sub(1).max(0) as f64;
+            let px = img.capture.x + ((x / denom_x) * max_dx).round() as i32;
+            let py = img.capture.y + ((y / denom_y) * max_dy).round() as i32;
+            Ok((px, py))
+        }
     }
+}
+
+/// Tính vùng ROI 160x160 kẹp trong virtual_bounds và trả tọa độ tương đối chính xác của điểm click bên trong ROI
+pub fn compute_clamped_click_roi(virtual_bounds: Rect, cx: i32, cy: i32, size: i32) -> Option<(Rect, i32, i32)> {
+    if virtual_bounds.width <= 0 || virtual_bounds.height <= 0 || size <= 0 {
+        return None;
+    }
+    let w = size.min(virtual_bounds.width).max(1);
+    let h = size.min(virtual_bounds.height).max(1);
+    let max_x = virtual_bounds.x + virtual_bounds.width - w;
+    let max_y = virtual_bounds.y + virtual_bounds.height - h;
+    let rx = (cx - w / 2).clamp(virtual_bounds.x, max_x);
+    let ry = (cy - h / 2).clamp(virtual_bounds.y, max_y);
+    let rel_x = (cx - rx).clamp(0, w - 1);
+    let rel_y = (cy - ry).clamp(0, h - 1);
+    Some((
+        Rect {
+            x: rx,
+            y: ry,
+            width: w,
+            height: h,
+        },
+        rel_x,
+        rel_y,
+    ))
 }
 
 /// Tính tọa độ điểm bấm theo neo tương đối trên khung hình chữ nhật của phần tử
@@ -772,7 +899,30 @@ fn preview_dry_run(
                         );
                     }
                 }
-                let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
+                let (px, py) = match resolve_xy_in_space(
+                    topo,
+                    opts.coord_space,
+                    opts.image_frame.as_ref(),
+                    false,
+                    *x,
+                    *y,
+                    *normalized,
+                    *monitor_index,
+                ) {
+                    Ok(pt) => pt,
+                    Err((is_stale, msg)) => {
+                        return fail_dry(
+                            if is_stale { "stale_frame" } else { "dry_run_failed" },
+                            idx,
+                            Some(msg),
+                            None,
+                            None,
+                            Some(vec!["desktop_observe(image_mode='window')".to_string()]),
+                            step_reports,
+                            logs,
+                        );
+                    }
+                };
                 if let Err((msg, occ)) = validate_click_target(topo, px, py, None, false) {
                     return fail_dry("dry_run_failed", idx, Some(msg), occ, None, None, step_reports, logs);
                 }
@@ -945,8 +1095,22 @@ fn preview_dry_run(
                 format!("[dry-run] set_node_value(#{} '{}', {} chars)", node.id, node.name, text.chars().count())
             }
             BatchStep::Drag { from_x, from_y, to_x, to_y, normalized, monitor_index, .. } => {
-                let (sx, sy) = resolve_xy(topo, *from_x, *from_y, *normalized, *monitor_index);
-                let (ex, ey) = resolve_xy(topo, *to_x, *to_y, *normalized, *monitor_index);
+                let (sx, sy) = match resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), false, *from_x, *from_y, *normalized, *monitor_index,
+                ) {
+                    Ok(pt) => pt,
+                    Err((is_stale, msg)) => {
+                        return fail_dry(if is_stale { "stale_frame" } else { "dry_run_failed" }, idx, Some(msg), None, None, None, step_reports, logs);
+                    }
+                };
+                let (ex, ey) = match resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), false, *to_x, *to_y, *normalized, *monitor_index,
+                ) {
+                    Ok(pt) => pt,
+                    Err((is_stale, msg)) => {
+                        return fail_dry(if is_stale { "stale_frame" } else { "dry_run_failed" }, idx, Some(msg), None, None, None, step_reports, logs);
+                    }
+                };
                 shapes.push(OverlayShape::Box {
                     bounds: Rect {
                         x: sx.min(ex),
@@ -959,7 +1123,14 @@ fn preview_dry_run(
                 format!("[dry-run] drag({},{})->({},{})", sx, sy, ex, ey)
             }
             BatchStep::Move { x, y, normalized, monitor_index } => {
-                let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
+                let (px, py) = match resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), false, *x, *y, *normalized, *monitor_index,
+                ) {
+                    Ok(pt) => pt,
+                    Err((is_stale, msg)) => {
+                        return fail_dry(if is_stale { "stale_frame" } else { "dry_run_failed" }, idx, Some(msg), None, None, None, step_reports, logs);
+                    }
+                };
                 shapes.push(OverlayShape::Crosshair { x: px, y: py, color: amber.clone() });
                 format!("[dry-run] move({}, {})", px, py)
             }
@@ -967,7 +1138,14 @@ fn preview_dry_run(
                 if node_id.is_some() || element_ref.is_some() {
                     format!("[dry-run] scroll_node(delta={})", delta)
                 } else {
-                    let (px, py) = resolve_xy(topo, x.unwrap_or(0.0), y.unwrap_or(0.0), *normalized, *monitor_index);
+                    let (px, py) = match resolve_xy_in_space(
+                        topo, opts.coord_space, opts.image_frame.as_ref(), false, x.unwrap_or(0.0), y.unwrap_or(0.0), *normalized, *monitor_index,
+                    ) {
+                        Ok(pt) => pt,
+                        Err((is_stale, msg)) => {
+                            return fail_dry(if is_stale { "stale_frame" } else { "dry_run_failed" }, idx, Some(msg), None, None, None, step_reports, logs);
+                        }
+                    };
                     format!("[dry-run] scroll({}, {} delta={})", px, py, delta)
                 }
             }
@@ -1008,6 +1186,7 @@ fn preview_dry_run(
 
 enum StepErr {
     Failed(String, Option<Vec<String>>),
+    StaleFrame(String),
     Occluded(String, OccludedBy),
     Ambiguous(String, Vec<FoundMatch>),
     ForegroundDenied(String),
@@ -1065,6 +1244,8 @@ pub fn execute_batch(
     let mut reads: Vec<NodeReadReport> = Vec::new();
     let mut completed = 0usize;
     let mut current_expected_hwnd = cached_hwnd;
+    let mut image_frame_invalidated = false;
+    let mut last_click_point: Option<(i32, i32)> = None;
     let bg_saved_fg = if opts.background {
         window::get_active_window().map(|w| w.hwnd)
     } else {
@@ -1166,40 +1347,55 @@ pub fn execute_batch(
                 if let Some(reason) = blocked_reason {
                     Err(StepErr::Failed(reason, None))
                 } else {
-                    let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                    let do_occ = check_occlusion.unwrap_or(opts.fence_mode == FenceMode::Strict);
-                    match validate_click_target(topo, px, py, current_expected_hwnd, do_occ && !opts.background) {
-                        Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
-                        Err((msg, None)) => Err(StepErr::Failed(msg, None)),
-                        Ok(()) => {
-                            let pre = if effective_verify {
-                                Some(capture_pre_verify(topo, uia, Some((px, py)), false))
-                            } else {
-                                None
-                            };
-                            if opts.highlight {
-                                overlay.flash_point(canvas, px, py);
-                            }
-                            let exec_res = if opts.background {
-                                match uia.try_invoke_at_point(px, py) {
-                                    Ok(true) => Ok(format!("bg_invoke_point({}, {})", px, py)),
-                                    _ => Err(StepErr::Failed(
-                                        format!(
-                                            "Chế độ background: điểm ({},{}) không hỗ trợ UIA InvokePattern (tắt background=false nếu cho phép di chuột)",
-                                            px, py
-                                        ),
-                                        None,
-                                    )),
+                    match resolve_xy_in_space(
+                        topo,
+                        opts.coord_space,
+                        opts.image_frame.as_ref(),
+                        image_frame_invalidated,
+                        *x,
+                        *y,
+                        *normalized,
+                        *monitor_index,
+                    ) {
+                        Err((true, msg)) => Err(StepErr::StaleFrame(msg)),
+                        Err((false, msg)) => Err(StepErr::Failed(msg, None)),
+                        Ok((px, py)) => {
+                            let do_occ = check_occlusion.unwrap_or(opts.fence_mode == FenceMode::Strict);
+                            match validate_click_target(topo, px, py, current_expected_hwnd, do_occ && !opts.background) {
+                                Err((msg, Some(occ))) => Err(StepErr::Occluded(msg, occ)),
+                                Err((msg, None)) => Err(StepErr::Failed(msg, None)),
+                                Ok(()) => {
+                                    let pre = if effective_verify {
+                                        Some(capture_pre_verify(topo, uia, Some((px, py)), false))
+                                    } else {
+                                        None
+                                    };
+                                    if opts.highlight {
+                                        overlay.flash_point(canvas, px, py);
+                                    }
+                                    let exec_res = if opts.background {
+                                        match uia.try_invoke_at_point(px, py) {
+                                            Ok(true) => Ok(format!("bg_invoke_point({}, {})", px, py)),
+                                            _ => Err(StepErr::Failed(
+                                                format!(
+                                                    "Chế độ background: điểm ({},{}) không hỗ trợ UIA InvokePattern (tắt background=false nếu cho phép di chuột)",
+                                                    px, py
+                                                ),
+                                                None,
+                                            )),
+                                        }
+                                    } else {
+                                        click_physical(topo, px, py, *button, *count)
+                                            .map(|_| format!("click_point({}, {})", px, py))
+                                            .map_err(|e| StepErr::Failed(e, None))
+                                    };
+                                    exec_res.map(|msg| {
+                                        last_click_point = Some((px, py));
+                                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                        (msg, v)
+                                    })
                                 }
-                            } else {
-                                click_physical(topo, px, py, *button, *count)
-                                    .map(|_| format!("click_point({}, {})", px, py))
-                                    .map_err(|e| StepErr::Failed(e, None))
-                            };
-                            exec_res.map(|msg| {
-                                let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
-                                (msg, v)
-                            })
+                            }
                         }
                     }
                 }
@@ -1304,6 +1500,7 @@ pub fn execute_batch(
                             };
 
                             res.map(|msg| {
+                                last_click_point = Some((cx, cy));
                                 if opts.auto_settle {
                                     step_settled = Some(settle_briefly(uia, primary_bounds, node_hwnd));
                                 }
@@ -1572,6 +1769,7 @@ pub fn execute_batch(
                                 };
 
                                 res.map(|msg| {
+                                    last_click_point = Some((cx, cy));
                                     if opts.auto_settle {
                                         step_settled = Some(settle_briefly(uia, primary_bounds, chosen.hwnd));
                                     }
@@ -1660,12 +1858,17 @@ pub fn execute_batch(
                 }
             }
             BatchStep::Move { x, y, normalized, monitor_index } => {
-                let (px, py) = resolve_xy(topo, *x, *y, *normalized, *monitor_index);
-                match validate_click_target(topo, px, py, None, false) {
-                    Err((msg, _)) => Err(StepErr::Failed(msg, None)),
-                    Ok(()) => move_mouse_physical(topo, px, py)
-                        .map(|_| (format!("move({}, {})", px, py), None))
-                        .map_err(|e| StepErr::Failed(e, None)),
+                match resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), image_frame_invalidated, *x, *y, *normalized, *monitor_index,
+                ) {
+                    Err((true, msg)) => Err(StepErr::StaleFrame(msg)),
+                    Err((false, msg)) => Err(StepErr::Failed(msg, None)),
+                    Ok((px, py)) => match validate_click_target(topo, px, py, None, false) {
+                        Err((msg, _)) => Err(StepErr::Failed(msg, None)),
+                        Ok(()) => move_mouse_physical(topo, px, py)
+                            .map(|_| (format!("move({}, {})", px, py), None))
+                            .map_err(|e| StepErr::Failed(e, None)),
+                    },
                 }
             }
             BatchStep::Drag {
@@ -1678,35 +1881,45 @@ pub fn execute_batch(
                 button,
                 steps: drag_steps,
             } => {
-                let (sx, sy) = resolve_xy(topo, *from_x, *from_y, *normalized, *monitor_index);
-                let (ex, ey) = resolve_xy(topo, *to_x, *to_y, *normalized, *monitor_index);
-                if let Err((msg, _)) = validate_click_target(topo, sx, sy, None, false)
-                    .and_then(|_| validate_click_target(topo, ex, ey, None, false))
-                {
-                    Err(StepErr::Failed(msg, None))
-                } else {
-                    if opts.highlight {
-                        overlay.flash_box(
-                            canvas,
-                            Rect {
-                                x: sx.min(ex),
-                                y: sy.min(ey),
-                                width: (ex - sx).abs().max(8),
-                                height: (ey - sy).abs().max(8),
-                            },
-                        );
+                let p1 = resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), image_frame_invalidated, *from_x, *from_y, *normalized, *monitor_index,
+                );
+                let p2 = resolve_xy_in_space(
+                    topo, opts.coord_space, opts.image_frame.as_ref(), image_frame_invalidated, *to_x, *to_y, *normalized, *monitor_index,
+                );
+                match (p1, p2) {
+                    (Err((true, msg)), _) | (_, Err((true, msg))) => Err(StepErr::StaleFrame(msg)),
+                    (Err((false, msg)), _) | (_, Err((false, msg))) => Err(StepErr::Failed(msg, None)),
+                    (Ok((sx, sy)), Ok((ex, ey))) => {
+                        if let Err((msg, _)) = validate_click_target(topo, sx, sy, None, false)
+                            .and_then(|_| validate_click_target(topo, ex, ey, None, false))
+                        {
+                            Err(StepErr::Failed(msg, None))
+                        } else {
+                            if opts.highlight {
+                                overlay.flash_box(
+                                    canvas,
+                                    Rect {
+                                        x: sx.min(ex),
+                                        y: sy.min(ey),
+                                        width: (ex - sx).abs().max(8),
+                                        height: (ey - sy).abs().max(8),
+                                    },
+                                );
+                            }
+                            let pre = if effective_verify {
+                                Some(capture_pre_verify(topo, uia, Some((ex, ey)), false))
+                            } else {
+                                None
+                            };
+                            drag_physical(topo, sx, sy, ex, ey, *button, *drag_steps)
+                                .map(|_| {
+                                    let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                    (format!("drag({},{})->({},{})", sx, sy, ex, ey), v)
+                                })
+                                .map_err(|e| StepErr::Failed(e, None))
+                        }
                     }
-                    let pre = if effective_verify {
-                        Some(capture_pre_verify(topo, uia, Some((ex, ey)), false))
-                    } else {
-                        None
-                    };
-                    drag_physical(topo, sx, sy, ex, ey, *button, *drag_steps)
-                        .map(|_| {
-                            let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
-                            (format!("drag({},{})->({},{})", sx, sy, ex, ey), v)
-                        })
-                        .map_err(|e| StepErr::Failed(e, None))
                 }
             }
             BatchStep::Scroll {
@@ -1769,28 +1982,34 @@ pub fn execute_batch(
                         None,
                     ))
                 } else {
-                    let (px, py) = resolve_xy(
+                    match resolve_xy_in_space(
                         topo,
+                        opts.coord_space,
+                        opts.image_frame.as_ref(),
+                        image_frame_invalidated,
                         x.unwrap_or(0.0),
                         y.unwrap_or(0.0),
                         *normalized,
                         *monitor_index,
-                    );
-                    match validate_click_target(topo, px, py, None, false) {
-                        Err((msg, _)) => Err(StepErr::Failed(msg, None)),
-                        Ok(()) => {
-                            let pre = if effective_verify {
-                                Some(capture_pre_verify(topo, uia, Some((px, py)), false))
-                            } else {
-                                None
-                            };
-                            scroll_physical(topo, px, py, *delta)
-                                .map(|_| {
-                                    let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
-                                    (format!("scroll({}, {} delta={})", px, py, delta), v)
-                                })
-                                .map_err(|e| StepErr::Failed(e, None))
-                        }
+                    ) {
+                        Err((true, msg)) => Err(StepErr::StaleFrame(msg)),
+                        Err((false, msg)) => Err(StepErr::Failed(msg, None)),
+                        Ok((px, py)) => match validate_click_target(topo, px, py, None, false) {
+                            Err((msg, _)) => Err(StepErr::Failed(msg, None)),
+                            Ok(()) => {
+                                let pre = if effective_verify {
+                                    Some(capture_pre_verify(topo, uia, Some((px, py)), false))
+                                } else {
+                                    None
+                                };
+                                scroll_physical(topo, px, py, *delta)
+                                    .map(|_| {
+                                        let v = pre.map(|p| evaluate_post_verify(uia, topo, &p, None));
+                                        (format!("scroll({}, {} delta={})", px, py, delta), v)
+                                    })
+                                    .map_err(|e| StepErr::Failed(e, None))
+                            }
+                        },
                     }
                 }
             }
@@ -1837,6 +2056,8 @@ pub fn execute_batch(
                 Some(win) => match window::focus_window(win.hwnd) {
                     Ok(w) if w.is_foreground => {
                         current_expected_hwnd = Some(w.hwnd);
+                        // Chuyển cửa sổ làm vô hiệu frame ảnh trước đó cho các bước tọa độ ảnh về sau
+                        image_frame_invalidated = true;
                         Ok((format!("focus_window('{}' fg=true)", w.title), Some(true)))
                     }
                     Ok(w) => Err(StepErr::ForegroundDenied(format!(
@@ -1862,6 +2083,7 @@ pub fn execute_batch(
                 quiet_ms,
                 stable_ticks,
             } => {
+                let prev_fg = window::get_active_window().map(|w| w.hwnd);
                 let out = wait_for_condition_ext(
                     uia,
                     condition.clone(),
@@ -1878,6 +2100,10 @@ pub fn execute_batch(
                 if let Some(reason) = out.interrupted_reason {
                     Err(StepErr::Failed(format!("interrupted: {}", reason), None))
                 } else if out.satisfied {
+                    let new_fg = window::get_active_window().map(|w| w.hwnd);
+                    if new_fg != prev_fg {
+                        image_frame_invalidated = true;
+                    }
                     Ok((format!("wait_for OK ({}ms): {}", out.elapsed_ms, out.detail), Some(true)))
                 } else {
                     Err(StepErr::Failed(out.detail, None))
@@ -1900,6 +2126,28 @@ pub fn execute_batch(
                     detail: msg,
                     occluded_by: None,
                 });
+            }
+            Err(StepErr::StaleFrame(err)) => {
+                watchdog::end_batch_guard();
+                step_reports.push(StepReport {
+                    index: idx,
+                    op: step.op_name().to_string(),
+                    status: "stale_frame".to_string(),
+                    verified: Some(false),
+                    settled: step_settled,
+                    elapsed_ms: step_ms,
+                    detail: err.clone(),
+                    occluded_by: None,
+                });
+                let mut r = BatchReport::base("stale_frame", completed, steps.len(), start.elapsed().as_millis() as u64);
+                r.verified = Some(false);
+                r.error = Some(format!("Frame ảnh đã cũ tại bước {}: {}", idx + 1, err));
+                r.next_actions = Some(vec!["Gọi desktop_observe(image_mode='window') lấy frame_id mới".to_string()]);
+                r.last_click_point = last_click_point;
+                attach_reads(&mut r, reads);
+                r.steps = Some(step_reports);
+                r.logs = Some(logs);
+                return r;
             }
             Err(StepErr::Occluded(err, occ)) => {
                 watchdog::end_batch_guard();
@@ -2013,6 +2261,7 @@ pub fn execute_batch(
         r.verified = Some(false);
         r.error = Some("Hậu kiểm Act->Verify không có bằng chứng thay đổi UI hoặc không thỏa expect (require_verify=true)".to_string());
         r.next_actions = Some(vec!["Truyền expect={...} hoặc gọi desktop_observe(image_mode='roi') để kiểm tra".to_string()]);
+        r.last_click_point = last_click_point;
         attach_reads(&mut r, reads);
         r.steps = Some(step_reports);
         r.logs = Some(logs);
@@ -2021,6 +2270,7 @@ pub fn execute_batch(
 
     let mut r = BatchReport::base("completed", completed, steps.len(), start.elapsed().as_millis() as u64);
     r.verified = batch_verified;
+    r.last_click_point = last_click_point;
     attach_reads(&mut r, reads);
     if opts.trace {
         r.steps = Some(step_reports);
@@ -2158,5 +2408,64 @@ mod tests {
             BatchStep::ClickQuery { auto_focus, .. } => assert!(!auto_focus),
             _ => panic!("Sai variant"),
         }
+    }
+
+    #[test]
+    fn coord_space_norm1000_image_px_rejects_oob_and_maps_accurately() {
+        use crate::geometry::MonitorInfo;
+        let topo = DisplayTopology {
+            monitors: vec![MonitorInfo {
+                index: 0,
+                id: "M0".into(),
+                primary: true,
+                bounds: Rect { x: 0, y: 0, width: 2560, height: 1440 },
+                work_area: Rect { x: 0, y: 0, width: 2560, height: 1400 },
+                dpi_x: 120,
+                scale_factor: 1.25,
+            }],
+            virtual_bounds: Rect { x: -1080, y: 0, width: 3640, height: 1920 },
+            topology_hash: "h".into(),
+        };
+        let img = ImageFrame {
+            frame_id: 7,
+            capture: Rect { x: 200, y: 100, width: 1001, height: 501 },
+            delivered: (1001, 501),
+            hwnd: Some(99),
+            mode: "window".into(),
+        };
+
+        // norm1000 chính xác tới pixel trên cửa sổ phụ
+        assert_eq!(
+            resolve_xy_in_space(&topo, CoordSpace::Norm1000, Some(&img), false, 500.0, 500.0, false, None).unwrap(),
+            (700, 350)
+        );
+        assert_eq!(
+            resolve_xy_in_space(&topo, CoordSpace::Norm1000, Some(&img), false, 0.0, 1000.0, false, None).unwrap(),
+            (200, 600)
+        );
+        // Ngoài [0..1000] phải reject, không clamp
+        assert!(resolve_xy_in_space(&topo, CoordSpace::Norm1000, Some(&img), false, 1001.0, 500.0, false, None).is_err());
+        assert!(resolve_xy_in_space(&topo, CoordSpace::Norm1000, Some(&img), false, -1.0, 500.0, false, None).is_err());
+        // Frame bị vô hiệu phải báo is_stale=true
+        let (is_stale, _) =
+            resolve_xy_in_space(&topo, CoordSpace::Norm1000, Some(&img), true, 500.0, 500.0, false, None).unwrap_err();
+        assert!(is_stale);
+
+        // image_px trên ảnh 2K resize về 1920x1080
+        let img2k = ImageFrame {
+            frame_id: 8,
+            capture: Rect { x: 0, y: 0, width: 2560, height: 1440 },
+            delivered: (1920, 1080),
+            hwnd: None,
+            mode: "full".into(),
+        };
+        let (px, py) = resolve_xy_in_space(&topo, CoordSpace::ImagePx, Some(&img2k), false, 960.0, 540.0, false, None).unwrap();
+        assert!((px - 1280).abs() <= 1 && (py - 720).abs() <= 1);
+        assert!(resolve_xy_in_space(&topo, CoordSpace::ImagePx, Some(&img2k), false, 1920.0, 10.0, false, None).is_err());
+
+        // ROI clamp sát mép trái màn phụ tọa độ âm (-1080, 0) giữ đúng tọa độ tương đối
+        let (roi, rx, ry) = compute_clamped_click_roi(topo.virtual_bounds, -1070, 12, 160).unwrap();
+        assert_eq!(roi, Rect { x: -1080, y: 0, width: 160, height: 160 });
+        assert_eq!((rx, ry), (10, 12));
     }
 }

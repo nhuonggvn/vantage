@@ -22,7 +22,7 @@ pub fn list_tools_payload() -> Value {
 fn tool_desktop_observe() -> Value {
     json!({
         "name": "desktop_observe",
-        "description": "Observe desktop: frame_id, active window, multi-monitor DPI, Pruned UIA Tree (diff/full), password redaction, and optional none/roi/full image.",
+        "description": "Observe desktop: frame_id, active window, multi-monitor DPI, Pruned UIA Tree (diff/full), password redaction, and optional none/full/window/roi image with SoM (#node_id) & 0..1000 grid.",
         "annotations": {
             "title": "Observe Desktop & UIA",
             "readOnlyHint": true,
@@ -34,7 +34,10 @@ fn tool_desktop_observe() -> Value {
             "type": "object",
             "properties": {
                 "monitor_index": { "type": "integer", "minimum": 0 },
-                "image_mode": { "type": "string", "enum": ["none", "full", "roi"], "default": "none" },
+                "image_mode": { "type": "string", "enum": ["none", "full", "window", "roi"], "default": "none" },
+                "target_window": { "type": "string", "description": "Window selector for image_mode='window'." },
+                "annotate": { "type": "string", "enum": ["none", "auto", "marks", "grid", "both"], "description": "Overlay: auto (marks+grid) for window/full, none for roi." },
+                "include_windows": { "type": "boolean", "default": false, "description": "Include top visible windows." },
                 "roi": {
                     "type": "object",
                     "properties": {
@@ -171,7 +174,8 @@ fn tool_desktop_act_batch() -> Value {
                         "properties": step_item_properties()
                     }
                 },
-                "frame_id": { "type": "integer" },
+                "frame_id": { "type": "integer", "description": "Must match latest image frame if coord_space!='physical'." },
+                "coord_space": { "type": "string", "enum": ["physical", "norm1000", "image_px"], "default": "physical", "description": "Coords: physical, 0..1000 on frame, or image px." },
                 "fence_mode": { "type": "string", "enum": ["relaxed", "strict"], "default": "relaxed" },
                 "verify": { "type": "boolean", "default": false, "description": "Enable post-action verification (returns verified: true/false)." },
                 "require_verify": { "type": "boolean", "default": false, "description": "If true and verified!=true, return status='verify_failed'." },
@@ -191,6 +195,7 @@ fn tool_desktop_act_batch() -> Value {
                 "background": { "type": "boolean", "default": false },
                 "abort_on_mouse_move": { "type": "boolean", "default": false },
                 "return_image": { "type": "boolean", "default": false },
+                "return_click_roi": { "type": "boolean", "default": false, "description": "Return 160x160 PNG '+' at last click." },
                 "monitor_index": { "type": "integer", "minimum": 0 },
                 "confirm_token": { "type": "string", "description": "Pass \"ALLOW_RISKY\" after user confirmation." }
             },
@@ -202,7 +207,7 @@ fn tool_desktop_act_batch() -> Value {
 fn tool_window_manage() -> Value {
     json!({
         "name": "window_manage",
-        "description": "Manage Windows native windows: list, active, focus (450ms verified), launch, close, minimize, maximize, resize_move.",
+        "description": "Manage Windows windows: list, active, focus (450ms), launch (Start Menu name/exe/URL), close (best-effort exit check), minimize, maximize, resize_move.",
         "annotations": {
             "title": "Manage Windows",
             "readOnlyHint": false,
@@ -214,7 +219,7 @@ fn tool_window_manage() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "active", "focus", "launch", "close", "minimize", "maximize", "resize_move"] },
-                "target": { "type": "string" },
+                "target": { "type": "string", "description": "App name/path/URL (launch) or title/process/PID/HWND." },
                 "args": { "type": "array", "items": { "type": "string" } },
                 "x": { "type": "integer" },
                 "y": { "type": "integer" },

@@ -2,6 +2,15 @@
 
 All notable changes to `vantage` are documented in this file.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **Unified Image Coordinate Space (`coord_space: "norm1000" | "image_px"`):** Batch-level coordinate space bound strictly to the latest `ImageFrame` (`frame_id`). Automatically maps normalized `0..1000` (Gemini-native) or delivered image pixels back to exact physical multi-monitor coordinates with zero 2K/DPI resize drift, rejects out-of-bounds coordinates (no silent clamping), and returns `stale_frame` whenever invalidated by a newer image-less observe, `window_manage` state change, or in-batch `focus_window`/`wait_for` window switch.
+- **Window-Only Capture (`image_mode: "window"`) & `include_windows`:** Crops strictly to the active or `target_window` DWM extended frame bounds (rejects minimized windows cleanly, reports `foreground` and `occluded` without stealing focus). Optional `include_windows: true` (`default: false`) includes top visible windows (`hwnd_hex|app|title`).
+- **Post-Resize Set-of-Mark (`#node_id`) & `0..1000` Grid (`annotate`):** Pure-Rust RGBA annotation with an embedded 5×7 bitmap font (0 new crates) executed *after* password redaction, OCR, and resize (keeping `pixel_hash` clean and labels sharp at delivered resolution). Labels use real UIA `#node_id` values and skip password/tiny nodes; `auto` on `window`/`full` draws both marks and a sparse `0..1000` grid + current cursor dot, while `roi` defaults to `none`.
+- **Closed-Loop Confirmation ROI (`return_click_roi`):** Optional `160×160` PNG around the last click point (clamped to screen bounds with `+` drawn at the exact relative click coordinate, password-redacted, tagged `coordinate_frame: false` + `observe_frame_id`, returned on `completed` and `verify_failed` without overwriting the active `ImageFrame`) — far cheaper than re-sending a full screenshot.
+- **Smart Start Menu & AppsFolder Launch + Verified Close:** `window_manage(action="launch")` replaces `cmd /C start` with direct Win32 `ShellExecuteW` (for URLs, `.lnk`, and `shell:AppsFolder`), fast Start Menu `.lnk` scanning (ambiguous matches return candidates instead of guessing), cached AppsFolder fallback for Store/UWP apps, OWASP injection filtering, null stdio on direct spawn (prevents MCP pipe hangs), and brief post-launch window polling returning `pid` + `window`. `window_manage(action="close")` performs a best-effort ~350 ms check returning `window_closed` and `process_exited`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

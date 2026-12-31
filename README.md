@@ -85,9 +85,9 @@
   <img src="assets/vantage-benchmark.svg" alt="vantage real-world benchmark chart" width="880">
 </p>
 
-| Capability | **vantage v0.4** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
+| Capability | **vantage v0.5** *(Windows Rust MCP)* | **OpenAI Skydive** | **Freefall** *(v0.5.0)* | **windows-mcp** *(Python)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Footprint** | **1 `.exe` (`~2.4 MB` gnullvm / `~2.8 MB` MSVC), `~13 MB` idle RAM (`~37 MB` peak)** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
+| **Footprint** | **1 `.exe` (`~2.3 MB` gnullvm / `~2.8 MB` MSVC), `~13 MB` idle RAM (`~37 MB` peak)** | ChatGPT app + H.264 | Swift + Python + Rust | Python (`80–150 MB RAM`) |
 | **Windows Native Readiness** | **Windows-first (Production)** | Windows 10/11 | macOS-first *(Win preview)* | Windows |
 | **Token Cost / 1-min Task** | **`~2.5k – 4.5k tokens`** *(15x–35x lower)* | `~60k – 150k tokens` | Stream-gated | `~15k – 25k tokens` |
 | **2K Screen Capture / Local OCR** | **`36 ms`** / **`112 ms`** (WinRT) | 5 FPS live video | Frame-gated | ~250–400 ms |
@@ -178,10 +178,10 @@ Clipboard I/O  : OK
 
 | # | Tool | Description |
 | :-: | :--- | :--- |
-| 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, and optional `none` / `roi` PNG / `full` JPEG capture. |
+| 1 | `desktop_observe` | Multi-monitor DPI state, **Compact UIA Tree Diff** (`#id\|role\|label\|x,y,wxh`), automatic **Password Redaction**, optional `include_windows`, and `none` / `roi` PNG / `window` (DWM bounds + `foreground`/`occluded`) / `full` JPEG capture with post-resize **Set-of-Mark (`#node_id`) &amp; `0..1000` grid** (`annotate`). |
 | 2 | `desktop_find` | Cross-window hybrid **UIA + WinRT OCR** locator (`scope=active \| window \| all_visible`, `1.5s` total budget, `DWMWA_CLOAKED` filter, IoU+containment dedupe) returning pid+hwnd stable `ref`, `hwnd`, `monitor_index`, `scanned_windows`, `truncated`, and exact physical coordinates in `~56 tokens`. |
-| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `read_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, modal-safe `WindowFromPoint` hit-test, **6 Background UIA patterns** (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Scroll`, `RangeValue` + `Text` via `read_node`), **Act → Verify** (`verify`/`expect`/`require_verify`), `auto_settle`, truly compact default output (`trace=true` for `steps[]`/`logs[]`), and `dry_run`. |
-| 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), `launch`, `close`, `minimize`, `maximize`, and cross-monitor `resize_move` (`< 5 ms`, 0 screenshots). |
+| 3 | `desktop_act_batch` | Chains **1–25 steps** (`click_query`, `click_point`, `click_node`, `read_node`, `set_node_value`, `drag`, `move`, `scroll`, `type_text`, `press_key`, `clipboard_paste`, `focus_window`, `wait`, `wait_for`) with `DisplayFrameFence`, batch-level **`coord_space`** (`physical` \| `norm1000` \| `image_px`, strictly bound to latest `ImageFrame` with `stale_frame` guard), modal-safe `WindowFromPoint` hit-test, **6 Background UIA patterns** (`Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Scroll`, `RangeValue` + `Text` via `read_node`), **Act → Verify** (`verify`/`expect`/`require_verify`), `auto_settle`, optional **`return_click_roi`** (`160×160` confirmation PNG with `+` at last click), compact default output (`trace=true` for `steps[]`/`logs[]`), and `dry_run`. |
+| 4 | `window_manage` | Instant `list`, `active`, `focus` (`AttachThreadInput`), **`launch`** (direct spawn / Start Menu `.lnk` via Win32 `ShellExecuteW` / cached AppsFolder fallback, returning `pid` + `window`), **`close`** (best-effort ~350 ms `window_closed` / `process_exited` check), `minimize`, `maximize`, and cross-monitor `resize_move`. |
 | 5 | `clipboard_io` | Direct Win32 UTF-16 clipboard `read` / `write` (full Unicode &amp; TSV spreadsheet pasting in `< 2 ms`). |
 | 6 | `desktop_wait_for` | Condition-based polling (`window_contains`, `window_active`, `window_exists`, `uia_text`, `uia_gone`, `uia_stable`, `ocr_text`, `pixel_changed`, `pixel_settled` with `quiet_ms`/`stable_ticks`). |
 | 7 | `overlay_draw` | Draws/clears boxes, circles, and crosshairs on a tight-bounded Win32 click-through overlay excluded from capture (`WDA_EXCLUDEFROMCAPTURE`). |
@@ -235,7 +235,7 @@ Clipboard I/O  : OK
 
 | Data Category | Stays 100% Local on Your PC | Returned to Your Chosen MCP Host |
 | :--- | :---: | :---: |
-| **Raw GDI screen buffers &amp; WinRT OCR processing** | Yes | Never (unless `image_mode` is explicitly `"roi"` or `"full"`) |
+| **Raw GDI screen buffers &amp; WinRT OCR processing** | Yes | Never (unless `image_mode` is explicitly `"roi"`, `"window"`, or `"full"`, or `return_click_roi` / `return_image` is enabled) |
 | **Password fields (`IsPassword` / credential boxes)** | Blacked out (`#000000`) in RAM | Never — pixels are overwritten before OCR or JPEG/PNG encoding |
 | **UIA Accessibility Tree** | Scanned &amp; diffed locally | Compact diff lines only (`~51 tokens` on unchanged/minor-change turns) |
 | **Outbound telemetry / crash reports / cloud calls** | **0 bytes** | **0 bytes** |
@@ -344,7 +344,8 @@ cargo test --all-targets
 - [x] **v0.2.1** — Single-turn `click_query` (2x faster end-to-end), `LLKHF_INJECTED`/`LLMHF_INJECTED` IME filter (fixes Vietnamese IME false interrupts), Skydive-style Double-Esc default session lock
 - [x] **v0.3.1** — Truly compact batch default (omits `steps[]`/`logs[]` unless `trace=true` or error), `require_verify` strict toggle, `1.5s` `all_visible` budget with `scanned_windows`/`truncated`, modal-safe popup hit-test, 450ms focus verify (`foreground_denied`), `pid`-bound `ref`, overlap-safe IoU+containment dedupe, `auto_focus=false` default with mandatory re-grounding, fixture-based QA &amp; CI size budget ([CHANGELOG.md](CHANGELOG.md))
 - [x] **v0.4.0** — Opt-in **Floating Status Pill** (`--status-pill` / `VANTAGE_STATUS_PILL=1`, GDI + `tiny-skia`, off by default), **6 Background UIA patterns** (`Toggle`, `SelectionItem`, `ExpandCollapse`, `Scroll`, `RangeValue`, `Text` + `read_node`), **Wait/Settle** upgrades (`window_active`, `window_exists`, `uia_gone`, `uia_stable`, `quiet_ms`, `auto_settle`), and in-repo `scripts/qa_hostile.ps1`
-- [ ] **v0.5** — Vision fallback (`desktop_observe(scope="window")`, relative ROI, OCR preprocessing), lightweight opt-in Browser CDP bridge, zero-copy DXGI / WGC capture &amp; reproducible benchmark suite
+- [x] **v0.5.0** — Unified `ImageFrame` coordinate space (`coord_space: norm1000 | image_px` with `stale_frame` guard &amp; out-of-bounds reject), DWM `image_mode="window"` capture (`foreground`/`occluded`), post-resize Set-of-Mark (`#node_id`) &amp; `0..1000` grid (`annotate`, 0 new crates), `include_windows`, closed-loop `return_click_roi` (`160×160` confirmation PNG, cheaper than full screenshots), Start Menu `.lnk` + `ShellExecuteW` + AppsFolder `launch`, and best-effort `close` exit verification
+- [ ] **v0.6+** — Packaging (`winget`/`scoop`) &amp; enhanced `doctor`, opt-in Browser CDP module, hardware-accelerated capture spike (`PrintWindow` / WGC)
 
 ---
 

@@ -362,6 +362,22 @@ fn qa_gate_1_to_5_full_adversarial_suite() {
         batch_schema["inputSchema"]["properties"]["require_verify"]["default"],
         false
     );
+    assert_eq!(
+        batch_schema["inputSchema"]["properties"]["coord_space"]["default"],
+        "physical"
+    );
+    assert_eq!(
+        batch_schema["inputSchema"]["properties"]["return_click_roi"]["default"],
+        false
+    );
+    let obs_schema = tools
+        .iter()
+        .find(|t| t["name"] == "desktop_observe")
+        .unwrap();
+    assert_eq!(
+        obs_schema["inputSchema"]["properties"]["include_windows"]["default"],
+        false
+    );
 
     // === GATE 1: State Transitions (A -> B -> A) & Zero Leftover Artifacts ===
     // 1a. Clipboard round-trip tiếng Việt + TSV -> Empty -> Restore nguyên trạng
@@ -1365,4 +1381,322 @@ fn qa_s1_background_uia_patterns_wait_settle_and_status_pill() {
         let (err, cl, _) = mcp_pill.call_tool("overlay_draw", json!({ "shapes": [] }));
         assert!(!err && cl["cleared"] == true);
     }
+}
+
+#[test]
+fn qa_s2_visual_grounding_norm1000_window_capture_and_launch() {
+    let _gui_guard = GUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mcp = McpClient::spawn();
+    let _form = WinFormsFixture::spawn();
+
+    // 1. Chờ Form xuất hiện và đưa lên foreground
+    let (err, ex, _) = mcp.call_tool(
+        "desktop_wait_for",
+        json!({
+            "condition": "window_exists",
+            "target": "VantageS1FixtureForm",
+            "timeout_ms": 8000,
+            "poll_ms": 80
+        }),
+    );
+    assert!(!err && ex["satisfied"] == true, "Form S2 không xuất hiện: {:?}", ex);
+
+    let (err, wlist, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "list", "target": "VantageS1FixtureForm" }),
+    );
+    assert!(!err);
+    let form_hwnd_hex = wlist["windows"][0]["hwnd_hex"].as_str().unwrap().to_string();
+    let (err, _, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "focus", "target": form_hwnd_hex }),
+    );
+    assert!(!err);
+    let (err, wa, _) = mcp.call_tool(
+        "desktop_wait_for",
+        json!({ "condition": "window_active", "target": form_hwnd_hex, "timeout_ms": 2000 }),
+    );
+    assert!(!err && wa["satisfied"] == true);
+
+    // 2. image_mode="window" + annotate="auto" + include_windows=true (lấy đúng DWM bounds & SoM marks)
+    let (err, obs_win, img_win) = mcp.call_tool(
+        "desktop_observe",
+        json!({
+            "image_mode": "window",
+            "uia_mode": "full",
+            "annotate": "auto",
+            "include_windows": true,
+            "compact": true
+        }),
+    );
+    assert!(!err, "desktop_observe(window) lỗi: {:?}", obs_win);
+    let img_obj = img_win.expect("image_mode='window' phải trả ảnh JPEG");
+    assert_eq!(img_obj["mimeType"], "image/jpeg");
+    assert!(img_obj["data"].as_str().unwrap().len() > 1000);
+    assert_eq!(obs_win["delivered_image"]["mode"], "window");
+    assert_eq!(obs_win["delivered_image"]["foreground"], true);
+    assert_eq!(obs_win["delivered_image"]["occluded"], false);
+    assert!(obs_win["delivered_image"]["annotated_marks"].as_u64().unwrap_or(0) >= 1);
+    assert!(obs_win["windows"].as_array().unwrap().len() <= 8);
+
+    let fid_win = obs_win["frame_id"].as_u64().unwrap();
+    let cap_b = &obs_win["delivered_image"]["bounds"];
+    let bx = cap_b["x"].as_i64().unwrap() as f64;
+    let by = cap_b["y"].as_i64().unwrap() as f64;
+    let bw = cap_b["width"].as_i64().unwrap() as f64;
+    let bh = cap_b["height"].as_i64().unwrap() as f64;
+
+    // 3. Từ vị trí nút 'Trigger Update', quy đổi sang hệ norm1000 (không truyền pixel vật lý!)
+    let (err, find_btn, _) = mcp.call_tool(
+        "desktop_find",
+        json!({
+            "query": "Trigger Update",
+            "scope": "window",
+            "target_window": form_hwnd_hex,
+            "use_ocr": false,
+            "highlight": false
+        }),
+    );
+    assert!(!err && find_btn["count"].as_u64().unwrap() >= 1);
+    let btn_cx = find_btn["matches"][0]["center"][0].as_i64().unwrap() as f64;
+    let btn_cy = find_btn["matches"][0]["center"][1].as_i64().unwrap() as f64;
+    let norm_x = ((btn_cx - bx) / (bw - 1.0).max(1.0)) * 1000.0;
+    let norm_y = ((btn_cy - by) / (bh - 1.0).max(1.0)) * 1000.0;
+
+    // 4. Reject tọa độ ngoài [0..1000] (tuyệt đối không clamp)
+    let (err, oob_n, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid_win,
+            "coord_space": "norm1000",
+            "highlight": false,
+            "steps": [{ "op": "click_point", "x": 1005.0, "y": 500.0 }]
+        }),
+    );
+    assert!(err && oob_n["status"] == "failed", "norm1000 > 1000 phải bị reject: {:?}", oob_n);
+
+    // 5. Bấm đúng nút 'Trigger Update' bằng coord_space="norm1000" + return_click_roi=true
+    let (err, click_n, roi_img) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid_win,
+            "coord_space": "norm1000",
+            "highlight": false,
+            "return_click_roi": true,
+            "steps": [{ "op": "click_point", "x": norm_x, "y": norm_y }]
+        }),
+    );
+    assert!(!err && click_n["status"] == "completed", "Click norm1000 thất bại: {:?}", click_n);
+    assert_eq!(click_n["click_roi"]["observe_frame_id"], fid_win);
+    assert_eq!(click_n["click_roi"]["coordinate_frame"], false);
+    assert!(click_n["click_roi"].get("frame_id").is_none());
+    assert_eq!(click_n["click_roi"]["roi"]["width"], 160);
+    assert_eq!(click_n["click_roi"]["roi"]["height"], 160);
+    let roi_obj = roi_img.expect("return_click_roi=true phải trả ảnh PNG 160x160");
+    assert_eq!(roi_obj["mimeType"], "image/png");
+    assert!(roi_obj["data"].as_str().unwrap().len() > 200);
+
+    // Xác nhận click norm1000 đã thực sự kích hoạt nút trên Form -> 'Status: Updated'
+    let (err, upd, _) = mcp.call_tool(
+        "desktop_wait_for",
+        json!({ "condition": "uia_text", "target": "Status: Updated", "timeout_ms": 2500 }),
+    );
+    assert!(!err && upd["satisfied"] == true, "Click norm1000 phải đổi trạng thái sang 'Status: Updated': {:?}", upd);
+
+    // Xác nhận return_click_roi KHÔNG ghi đè snap.image_frame (dry_run với fid_win vẫn hợp lệ)
+    let (err, still_valid, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid_win,
+            "coord_space": "norm1000",
+            "dry_run": true,
+            "highlight": false,
+            "steps": [{ "op": "click_point", "x": 500.0, "y": 500.0 }]
+        }),
+    );
+    assert!(!err && still_valid["status"] == "dry_run_preview", "return_click_roi không được ghi đè ImageFrame: {:?}", still_valid);
+
+    // 6. Vô hiệu frame sau observe không có ảnh (image_mode='none') -> bắt buộc trả stale_frame
+    let (err, _, _) = mcp.call_tool(
+        "desktop_observe",
+        json!({ "image_mode": "none", "uia_mode": "none" }),
+    );
+    assert!(!err);
+    let (err, stale1, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid_win,
+            "coord_space": "norm1000",
+            "highlight": false,
+            "steps": [{ "op": "click_point", "x": 500.0, "y": 500.0 }]
+        }),
+    );
+    assert!(err && stale1["status"] == "stale_frame", "Phải trả stale_frame sau observe(none): {:?}", stale1);
+
+    // 7. Vô hiệu frame sau window_manage(focus) và trong cùng batch sau focus_window
+    let (err, obs2, _) = mcp.call_tool(
+        "desktop_observe",
+        json!({ "image_mode": "window", "uia_mode": "none" }),
+    );
+    assert!(!err);
+    let fid2 = obs2["frame_id"].as_u64().unwrap();
+
+    // Trong cùng batch: focus_window -> click_point(norm1000) phải bị chặn stale_frame
+    let (err, stale_in_batch, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid2,
+            "coord_space": "norm1000",
+            "highlight": false,
+            "steps": [
+                { "op": "focus_window", "target": form_hwnd_hex },
+                { "op": "click_point", "x": 500.0, "y": 500.0 }
+            ]
+        }),
+    );
+    assert!(
+        err && stale_in_batch["status"] == "stale_frame",
+        "Sau focus_window trong batch phải chặn bước tọa độ ảnh: {:?}",
+        stale_in_batch
+    );
+
+    // Spawn Notepad che phủ Form -> kiểm tra window_manage(focus) vô hiệu frame và image_mode='window' báo occluded
+    let mut blocker = WindowFixture::spawn_notepad(&mut mcp);
+    let bw_info = blocker.wait_window(&mut mcp);
+    let np_hex = bw_info["hwnd_hex"].as_str().unwrap().to_string();
+    let (err, _, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "resize_move", "target": np_hex, "x": 60, "y": 60, "width": 520, "height": 480 }),
+    );
+    assert!(!err);
+    let (err, _, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "focus", "target": np_hex }),
+    );
+    assert!(!err);
+
+    // Frame fid2 bị vô hiệu bởi window_manage(focus)
+    let (err, stale2, _) = mcp.call_tool(
+        "desktop_act_batch",
+        json!({
+            "frame_id": fid2,
+            "coord_space": "norm1000",
+            "highlight": false,
+            "steps": [{ "op": "click_point", "x": 500.0, "y": 500.0 }]
+        }),
+    );
+    assert!(err && stale2["status"] == "stale_frame");
+
+    // Hồi quy #1: observe sang cửa sổ khác (Notepad) với uia_mode="none" + annotate="marks" KHÔNG được vẽ nhãn cũ của Form
+    let (err, no_stale_marks, _) = mcp.call_tool(
+        "desktop_observe",
+        json!({
+            "image_mode": "window",
+            "target_window": np_hex,
+            "uia_mode": "none",
+            "annotate": "marks"
+        }),
+    );
+    assert!(!err, "Observe Notepad với uia_mode=none lỗi: {:?}", no_stale_marks);
+    assert!(
+        no_stale_marks["delivered_image"].get("annotated_marks").is_none(),
+        "uia_mode=none không được tái sử dụng node cũ để vẽ SoM marks: {:?}",
+        no_stale_marks["delivered_image"]
+    );
+
+    // Chụp target_window là Form đang bị Notepad che phủ -> foreground=false, occluded=true (không cướp focus)
+    let (err, occ_obs, _) = mcp.call_tool(
+        "desktop_observe",
+        json!({ "image_mode": "window", "target_window": form_hwnd_hex, "uia_mode": "none" }),
+    );
+    assert!(!err, "Chụp cửa sổ nền bị lỗi: {:?}", occ_obs);
+    assert_eq!(occ_obs["delivered_image"]["foreground"], false);
+    assert_eq!(occ_obs["delivered_image"]["occluded"], true);
+
+    // Minimize Form rồi chụp image_mode='window' -> phải báo lỗi rõ ràng, không chụp vùng rỗng
+    let (err, _, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "minimize", "target": form_hwnd_hex }),
+    );
+    assert!(!err);
+    let (err, min_obs, _) = mcp.call_tool(
+        "desktop_observe",
+        json!({ "image_mode": "window", "target_window": form_hwnd_hex, "uia_mode": "none" }),
+    );
+    assert!(err, "Cửa sổ minimize không được phép chụp window mode: {:?}", min_obs);
+
+    // 8. Kiểm tra launch an toàn: chặn injection, tách rõ spawned pid với blocker cũ, verify close và đảm bảo 0 notepad.exe sót
+    let (err, inj_launch, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "launch", "target": "notepad & calc" }),
+    );
+    assert!(err, "Launch chứa ký tự injection phải bị chặn: {:?}", inj_launch);
+
+    let list_np_pids = |client: &mut McpClient| -> Vec<u64> {
+        let (e, p, _) = client.call_tool("sys_process", json!({ "action": "list", "filter": "notepad" }));
+        if e {
+            return Vec::new();
+        }
+        p["processes"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|it| it["pid"].as_u64()).collect())
+            .unwrap_or_default()
+    };
+    let np_pids_before_launch = list_np_pids(&mut mcp);
+
+    let (err, np_launch, _) = mcp.call_tool(
+        "window_manage",
+        json!({ "action": "launch", "target": "notepad" }),
+    );
+    assert!(!err, "Launch notepad lỗi: {:?}", np_launch);
+    assert_eq!(np_launch["method"], "direct_spawn");
+    let spawned_pid = np_launch["pid"].as_u64().expect("direct_spawn phải trả pid");
+    assert!(
+        !np_pids_before_launch.contains(&spawned_pid),
+        "Launch không được trả nhầm PID Notepad cũ ({:?}): {:?}",
+        np_pids_before_launch,
+        np_launch
+    );
+
+    if let Some(h) = np_launch["window"]["hwnd_hex"].as_str() {
+        assert_ne!(h, np_hex, "Launch không được khớp nhầm HWND của blocker Notepad cũ!");
+        let (err, close_res, _) = mcp.call_tool("window_manage", json!({ "action": "close", "target": h }));
+        assert!(!err, "window_manage(close) lỗi: {:?}", close_res);
+        assert_eq!(close_res["window_closed"], true);
+        assert!(close_res["process_exited"].is_boolean());
+    }
+    // Dọn chắc chắn cả spawned_pid lẫn window.pid (phòng trường hợp Win11 packaged Notepad đổi PID)
+    let mut to_kill = vec![spawned_pid];
+    if let Some(wpid) = np_launch["window"]["pid"].as_u64() {
+        if wpid != spawned_pid && !np_pids_before_launch.contains(&wpid) {
+            to_kill.push(wpid);
+        }
+    }
+    for kpid in to_kill {
+        let _ = mcp.call_tool(
+            "sys_process",
+            json!({ "action": "kill", "pid": kpid, "confirm_token": "ALLOW_RISKY" }),
+        );
+    }
+
+    // Đóng luôn blocker Notepad và xác nhận 0 notepad.exe mới còn sót sau khi launch + close
+    drop(blocker);
+    let wait_clean_deadline = Instant::now() + Duration::from_secs(2);
+    let mut stray_new_np = Vec::new();
+    while Instant::now() < wait_clean_deadline {
+        let cur = list_np_pids(&mut mcp);
+        stray_new_np = cur
+            .into_iter()
+            .filter(|pid| !np_pids_before_launch.contains(pid) || *pid == spawned_pid)
+            .collect();
+        if stray_new_np.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        stray_new_np.is_empty(),
+        "Phát hiện notepad.exe sót sau launch+close: {:?}",
+        stray_new_np
+    );
 }
